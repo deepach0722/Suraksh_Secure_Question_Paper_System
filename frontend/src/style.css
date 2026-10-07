@@ -1,0 +1,30 @@
+*{box-sizing:border-box}
+body{margin:0;font-family:Arial,sans-serif;background:#f5f7fb;color:#172033}
+.app{max-width:1050px;margin:auto;padding:30px 20px 80px}
+header{margin-bottom:28px}
+h1{margin:0;font-size:36px}
+header p{color:#667085}
+.card{background:#fff;padding:24px;margin-bottom:18px;border-radius:16px;border:1px solid #e4e7ec;box-shadow:0 4px 16px rgba(16,24,40,.05)}
+label{display:block;margin:18px 0;font-weight:600}
+input{display:block;width:100%;margin-top:7px;padding:12px;border:1px solid #d0d5dd;border-radius:8px;font-size:15px}
+button{padding:12px 18px;border:0;border-radius:8px;background:#175cd3;color:#fff;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5}
+.success{display:flex;justify-content:space-between;margin-top:16px;padding:14px;background:#ecfdf3;color:#027a48;border-radius:9px}
+.hint{font-size:14px;color:#667085;margin:8px 0 18px}
+.list{border:1px solid #eaecf0;border-radius:10px;padding:0 18px}
+.question-block{padding:16px 0;border-bottom:1px solid #eaecf0}
+.question-block:last-child{border-bottom:0}
+.question-line{display:flex;gap:10px;align-items:flex-start;line-height:1.65}
+.question-number{font-weight:700;min-width:28px}
+.question-text{flex:1;white-space:pre-wrap}
+.options{margin-top:9px;margin-left:38px;display:flex;flex-direction:column;gap:5px}
+.option{display:grid;grid-template-columns:28px 1fr;gap:7px;line-height:1.55;align-items:start}
+.option-label{font-weight:600}
+.paper{padding:28px;border:1px solid #d0d5dd;background:#fff;margin-bottom:18px}
+.paper h3{text-align:center;margin:0 0 28px}
+.paper .question-block{padding:13px 0}
+.status{position:fixed;right:20px;bottom:20px;padding:12px 18px;background:#172033;color:#fff;border-radius:8px;max-width:420px}
+@media(max-width:650px){.app{padding:15px}.success{flex-direction:column;gap:6px}.options{margin-left:28px}.paper{padding:18px}}
+.button-row { display:flex; gap:12px; flex-wrap:wrap; margin-top:12px; }
+.security-panel { margin-top:18px; padding:16px; border:1px solid #cfe4d3; border-radius:10px; background:#f4fbf5; }
+.security-panel h3 { margin-top:0; }
