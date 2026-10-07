@@ -1,12 +1,17 @@
 from pathlib import Path
 from uuid import uuid4
-
+import json
+from fastapi import File, UploadFile
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 import psycopg
-
+from .services.face_service import (
+    encode_face,
+    compare_faces,
+    check_liveness,
+)
 from fastapi import Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from .services.auth import verify_password, create_access_token, decode_access_token
@@ -627,4 +632,163 @@ def get_center_exam_papers(
             }
             for row in rows
         ],
+    }
+@app.post("/api/face/enroll")
+async def enroll_face(
+    file: UploadFile = File(...),
+    current_user=Depends(get_current_user),
+):
+    allowed_roles = {"CONTROLLER", "CENTER_OFFICER"}
+
+    if current_user.get("role") not in allowed_roles:
+        raise HTTPException(
+            status_code=403,
+            detail="Face enrollment is not allowed for this role",
+        )
+
+    try:
+        image_bytes = await file.read()
+
+        if not image_bytes:
+            raise ValueError("No image received")
+
+        face_encoding = encode_face(image_bytes)
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        )
+
+    user_id = current_user["sub"]
+
+    with psycopg.connect(settings.postgres_dsn) as conn:
+        result = conn.execute(
+            """
+            UPDATE users
+            SET face_embedding = %s
+            WHERE id = %s
+            RETURNING username
+            """,
+            (
+                json.dumps(face_encoding),
+                int(user_id),
+            ),
+        ).fetchone()
+
+        conn.commit()
+
+    if not result:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found",
+        )
+
+    return {
+        "message": "Face enrolled successfully",
+        "username": result[0],
+        "role": current_user.get("role"),
+    }
+@app.post("/api/face/liveness")
+async def verify_liveness(
+    files: list[UploadFile] = File(...),
+    current_user=Depends(get_current_user),
+):
+    if current_user.get("role") not in {
+        "CONTROLLER",
+        "CENTER_OFFICER",
+    }:
+        raise HTTPException(
+            status_code=403,
+            detail="Liveness verification is not allowed for this role",
+        )
+
+    if len(files) < 3:
+        raise HTTPException(
+            status_code=400,
+            detail="At least 3 frames are required",
+        )
+
+    frame_bytes_list = []
+
+    for file in files[:5]:
+        image_bytes = await file.read()
+
+        if not image_bytes:
+            raise HTTPException(
+                status_code=400,
+                detail="Empty camera frame received",
+            )
+
+        frame_bytes_list.append(image_bytes)
+
+    result = check_liveness(frame_bytes_list)
+
+    if not result["live"]:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "message": "Liveness verification failed",
+                "reason": result["reason"],
+                "movement_score": result.get("movement_score"),
+            },
+        )
+
+    return {
+        "live": True,
+        "message": "Liveness verification successful",
+        "movement_score": result.get("movement_score"),
+    }
+@app.post("/api/face/verify")
+async def verify_face(
+    file: UploadFile = File(...),
+    current_user=Depends(get_current_user),
+):
+    try:
+        image_bytes = await file.read()
+
+        captured_encoding = encode_face(image_bytes)
+
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        )
+
+    user_id = int(current_user["sub"])
+
+    with psycopg.connect(settings.postgres_dsn) as conn:
+        row = conn.execute(
+            """
+            SELECT face_embedding
+            FROM users
+            WHERE id = %s
+              AND is_active = TRUE
+            """,
+            (user_id,),
+        ).fetchone()
+
+    if not row or not row[0]:
+        raise HTTPException(
+            status_code=400,
+            detail="Face is not enrolled",
+        )
+
+    stored_encoding = row[0]
+
+    result = compare_faces(
+        stored_encoding,
+        captured_encoding,
+    )
+
+    if not result["matched"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Face verification failed",
+        )
+
+    return {
+        "verified": True,
+        "message": "Face verification successful",
+        "distance": result["distance"],
     }

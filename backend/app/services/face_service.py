@@ -1,0 +1,158 @@
+import io
+import numpy as np
+import face_recognition
+
+
+def load_face_image(image_bytes: bytes):
+    return face_recognition.load_image_file(
+        io.BytesIO(image_bytes)
+    )
+
+
+def detect_faces(image_bytes: bytes):
+    image = load_face_image(image_bytes)
+
+    locations = face_recognition.face_locations(image)
+
+    return locations
+
+
+def encode_face(image_bytes: bytes):
+    """
+    Convert uploaded image bytes into a 128-dimensional face encoding.
+    Exactly one face must be present.
+    """
+
+    image = load_face_image(image_bytes)
+
+    locations = face_recognition.face_locations(image)
+
+    if len(locations) == 0:
+        raise ValueError("No face detected")
+
+    if len(locations) > 1:
+        raise ValueError("Multiple faces detected")
+
+    encodings = face_recognition.face_encodings(
+        image,
+        known_face_locations=locations,
+    )
+
+    if not encodings:
+        raise ValueError("Unable to encode face")
+
+    return encodings[0].tolist()
+
+
+def compare_faces(
+    stored_encoding: list,
+    captured_encoding: list,
+    tolerance: float = 0.50,
+):
+    stored_encoding = np.array(
+        stored_encoding,
+        dtype=np.float64,
+    )
+
+    captured_encoding = np.array(
+        captured_encoding,
+        dtype=np.float64,
+    )
+
+    result = face_recognition.compare_faces(
+        [stored_encoding],
+        captured_encoding,
+        tolerance=tolerance,
+    )
+
+    distance = face_recognition.face_distance(
+        [stored_encoding],
+        captured_encoding,
+    )[0]
+
+    return {
+        "matched": bool(result[0]),
+        "distance": float(distance),
+    }
+
+
+def check_liveness(frame_bytes_list: list):
+    """
+    Basic multi-frame liveness check.
+
+    Requires:
+    - at least 3 frames
+    - exactly one face in every frame
+    - face position/size should change slightly between frames
+
+    This is a basic project-level anti-spoofing layer.
+    It is NOT a production-grade biometric liveness detector.
+    """
+
+    if len(frame_bytes_list) < 3:
+        return {
+            "live": False,
+            "reason": "Not enough frames for liveness check",
+        }
+
+    face_data = []
+
+    for frame_bytes in frame_bytes_list:
+        image = load_face_image(frame_bytes)
+
+        locations = face_recognition.face_locations(image)
+
+        if len(locations) == 0:
+            return {
+                "live": False,
+                "reason": "Face missing in one or more frames",
+            }
+
+        if len(locations) > 1:
+            return {
+                "live": False,
+                "reason": "Multiple faces detected",
+            }
+
+        top, right, bottom, left = locations[0]
+
+        width = right - left
+        height = bottom - top
+
+        center_x = (left + right) / 2
+        center_y = (top + bottom) / 2
+
+        face_data.append({
+            "center_x": center_x,
+            "center_y": center_y,
+            "width": width,
+            "height": height,
+        })
+
+    movement = 0.0
+
+    for i in range(1, len(face_data)):
+        previous = face_data[i - 1]
+        current = face_data[i]
+
+        movement += (
+            abs(current["center_x"] - previous["center_x"])
+            + abs(current["center_y"] - previous["center_y"])
+            + abs(current["width"] - previous["width"])
+            + abs(current["height"] - previous["height"])
+        )
+
+    movement /= len(face_data) - 1
+
+    if movement < 2.0:
+        return {
+            "live": False,
+            "reason": "Insufficient facial movement detected",
+            "movement_score": float(movement),
+        }
+
+    return {
+        "live": True,
+        "reason": "Live face detected",
+        "movement_score": float(movement),
+    }

@@ -263,3 +263,39 @@ button:disabled{opacity:.5}
   width: auto;
   min-width: 100px;
 }
+/* ============================================================
+   FACE VERIFICATION
+   ============================================================ */
+
+.face-camera-box {
+  width: 100%;
+  max-width: 420px;
+  margin: 20px auto;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #0f172a;
+  border: 2px solid #2563eb;
+}
+
+.face-camera-box video {
+  display: block;
+  width: 100%;
+  height: 320px;
+  object-fit: cover;
+}
+
+.secondary-button {
+  width: 100%;
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  background: #ffffff;
+  color: #1e293b;
+  cursor: pointer;
+  font-size: 14px;
+}
+
+.secondary-button:hover {
+  background: #f8fafc;
+}

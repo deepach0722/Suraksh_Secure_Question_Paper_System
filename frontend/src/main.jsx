@@ -1,10 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import axios from "axios";
 import "./style.css";
 
 const API = "http://localhost:8000/api";
-
 
 // ============================================================
 // LOGIN
@@ -14,8 +13,40 @@ function Login({ onLogin }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+
+  const [faceStep, setFaceStep] = useState(false);
+  const [userData, setUserData] = useState(null);
+
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+
+  async function startCamera() {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: true,
+        audio: false,
+      });
+
+      streamRef.current = stream;
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+      }
+    } catch (e) {
+      setError("Camera access is required for face verification.");
+      setFaceStep(false);
+    }
+  }
+
+  function stopCamera() {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+  }
 
   async function handleLogin(e) {
     e.preventDefault();
@@ -42,16 +73,224 @@ function Login({ onLogin }) {
       axios.defaults.headers.common.Authorization =
         `Bearer ${access_token}`;
 
-      onLogin(user);
+      setUserData(user);
+      setFaceStep(true);
+
+      await startCamera();
     } catch (e) {
       setError(
         e.response?.data?.detail ||
-        "Invalid username or password."
+          "Invalid username or password."
       );
     } finally {
       setLoading(false);
     }
   }
+
+  async function verifyFace() {
+    
+  if (!videoRef.current) {
+    setError("Camera is not ready.");
+    return;
+  }
+
+  setLoading(true);
+  setError("");
+
+  try {
+    const video = videoRef.current;
+
+    if (!video.videoWidth || !video.videoHeight) {
+      throw new Error("Camera is still loading. Please wait.");
+    }
+
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+
+    const context = canvas.getContext("2d");
+
+    // Capture 3 frames
+    const frames = [];
+
+    for (let i = 0; i < 3; i++) {
+      context.drawImage(
+        video,
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      );
+
+      const blob = await new Promise((resolve) => {
+        canvas.toBlob(resolve, "image/jpeg", 0.9);
+      });
+
+      if (!blob) {
+        throw new Error("Could not capture camera frame.");
+      }
+
+      frames.push(blob);
+
+      // Wait between frames
+      if (i < 2) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, 500)
+        );
+      }
+    }
+
+    // =====================================================
+    // STEP 1: LIVENESS CHECK
+    // =====================================================
+
+    const livenessForm = new FormData();
+
+    frames.forEach((frame, index) => {
+      livenessForm.append(
+        "files",
+        frame,
+        `frame_${index + 1}.jpg`
+      );
+    });
+
+    await axios.post(
+      `${API}/face/liveness`,
+      livenessForm
+    );
+
+    // =====================================================
+    // STEP 2: FACE VERIFICATION
+    // =====================================================
+
+    const verifyForm = new FormData();
+
+    verifyForm.append(
+      "file",
+      frames[2],
+      "face-verification.jpg"
+    );
+
+    const response = await axios.post(
+      `${API}/face/verify`,
+      verifyForm
+    );
+
+    if (response.data.verified) {
+      stopCamera();
+      setFaceStep(false);
+
+      onLogin(userData);
+    } else {
+      setError("Face verification failed.");
+    }
+
+  } catch (e) {
+    console.error("Face verification error:", e);
+
+    let message = "Face verification failed.";
+
+    const detail = e.response?.data?.detail;
+
+    if (typeof detail === "string") {
+      message = detail;
+    } else if (detail?.reason) {
+      message = detail.reason;
+    } else if (detail?.message) {
+      message = detail.message;
+    } else if (e.message) {
+      message = e.message;
+    }
+
+    setError(message);
+  } finally {
+    setLoading(false);
+  }
+}
+
+  useEffect(() => {
+    return () => {
+      stopCamera();
+    };
+  }, []);
+
+  // ----------------------------------------------------------
+  // FACE VERIFICATION SCREEN
+  // ----------------------------------------------------------
+
+  if (faceStep) {
+    return (
+      <div className="login-page">
+        <div className="login-card">
+
+          <div className="login-brand">
+            <div className="brand-mark">S</div>
+
+            <div>
+              <h1>Suraksh</h1>
+              <p>Secure Question Paper System</p>
+            </div>
+          </div>
+
+          <div className="login-heading">
+            <h2>Face Verification</h2>
+
+            <p>
+              Please look directly at the camera to verify
+              your identity.
+            </p>
+          </div>
+
+          <div className="face-camera-box">
+            <video
+              ref={videoRef}
+              autoPlay
+              playsInline
+              muted
+            />
+          </div>
+
+          {error && (
+            <div className="login-error">
+              {error}
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="login-button"
+            onClick={verifyFace}
+            disabled={loading}
+          >
+            {loading ? "Verifying..." : "Verify Face"}
+          </button>
+
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => {
+              stopCamera();
+
+              setFaceStep(false);
+              setUserData(null);
+
+              localStorage.removeItem("suraksh_token");
+              localStorage.removeItem("suraksh_user");
+
+              delete axios.defaults.headers.common.Authorization;
+            }}
+          >
+            Back to Login
+          </button>
+
+        </div>
+      </div>
+    );
+  }
+
+  // ----------------------------------------------------------
+  // USERNAME + PASSWORD LOGIN
+  // ----------------------------------------------------------
 
   return (
     <div className="login-page">
@@ -68,7 +307,10 @@ function Login({ onLogin }) {
 
         <div className="login-heading">
           <h2>Welcome back</h2>
-          <p>Sign in to access your secure dashboard.</p>
+
+          <p>
+            Sign in to access your secure dashboard.
+          </p>
         </div>
 
         <form onSubmit={handleLogin}>
@@ -80,7 +322,9 @@ function Login({ onLogin }) {
               type="text"
               placeholder="Enter your username"
               value={username}
-              onChange={(e) => setUsername(e.target.value)}
+              onChange={(e) =>
+                setUsername(e.target.value)
+              }
             />
           </label>
 
@@ -90,16 +334,24 @@ function Login({ onLogin }) {
             <div className="password-wrap">
 
               <input
-                type={showPassword ? "text" : "password"}
+                type={
+                  showPassword
+                    ? "text"
+                    : "password"
+                }
                 placeholder="Enter your password"
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={(e) =>
+                  setPassword(e.target.value)
+                }
               />
 
               <button
                 type="button"
                 className="password-toggle"
-                onClick={() => setShowPassword(!showPassword)}
+                onClick={() =>
+                  setShowPassword(!showPassword)
+                }
               >
                 {showPassword ? "Hide" : "Show"}
               </button>
@@ -118,7 +370,9 @@ function Login({ onLogin }) {
             className="login-button"
             disabled={loading}
           >
-            {loading ? "Signing in..." : "Sign In"}
+            {loading
+              ? "Signing in..."
+              : "Sign In"}
           </button>
 
         </form>
@@ -133,7 +387,6 @@ function Login({ onLogin }) {
     </div>
   );
 }
-
 
 // ============================================================
 // QUESTION FORMATTER
@@ -168,7 +421,6 @@ function FormattedQuestion({ question, number }) {
               className="option"
               key={`${number}-${option.label}`}
             >
-
               <span className="option-label">
                 {option.label}.
               </span>
@@ -176,7 +428,6 @@ function FormattedQuestion({ question, number }) {
               <span>
                 {option.text}
               </span>
-
             </div>
           ))}
 
@@ -186,7 +437,6 @@ function FormattedQuestion({ question, number }) {
     </div>
   );
 }
-
 
 // ============================================================
 // CENTER OFFICER DASHBOARD
@@ -206,12 +456,13 @@ function CenterOfficerDashboard({ user, onLogout }) {
         `${API}/center/exam-papers`
       );
 
-      setPapers(response.data.exam_papers || []);
-
+      setPapers(
+        response.data.exam_papers || []
+      );
     } catch (e) {
       setError(
         e.response?.data?.detail ||
-        "Could not load assigned exam papers."
+          "Could not load assigned exam papers."
       );
     } finally {
       setLoading(false);
@@ -260,11 +511,11 @@ function CenterOfficerDashboard({ user, onLogout }) {
           </p>
 
           <p className="hint">
-            View exam papers assigned to your examination center.
+            View exam papers assigned to your
+            examination center.
           </p>
 
         </section>
-
 
         <section className="card">
 
@@ -276,11 +527,12 @@ function CenterOfficerDashboard({ user, onLogout }) {
               onClick={loadPapers}
               disabled={loading}
             >
-              {loading ? "Loading..." : "Refresh"}
+              {loading
+                ? "Loading..."
+                : "Refresh"}
             </button>
 
           </div>
-
 
           {error && (
             <div className="login-error">
@@ -288,82 +540,80 @@ function CenterOfficerDashboard({ user, onLogout }) {
             </div>
           )}
 
-
-          {!loading && !error && papers.length === 0 && (
-            <div className="hint">
-              No exam papers assigned to this center.
-            </div>
-          )}
-
-
-          {!loading && papers.length > 0 && (
-
-            <div className="paper-table">
-
-              <div className="paper-table-header">
-
-                <span>Exam</span>
-                <span>Questions</span>
-                <span>Release Time</span>
-                <span>Status</span>
-                <span>Action</span>
-
+          {!loading &&
+            !error &&
+            papers.length === 0 && (
+              <div className="hint">
+                No exam papers assigned to this
+                center.
               </div>
+            )}
 
+          {!loading &&
+            papers.length > 0 && (
 
-              {papers.map((paper) => (
+              <div className="paper-table">
 
-                <div
-                  className="paper-table-row"
-                  key={paper.assignment_id}
-                >
-
-                  <span>
-                    <strong>
-                      {paper.exam_name || "Exam Paper"}
-                    </strong>
-                  </span>
-
-
-                  <span>
-                    {paper.question_count}
-                  </span>
-
-
-                  <span>
-                    {new Date(
-                      paper.release_at
-                    ).toLocaleString()}
-                  </span>
-
-
-                  <span>
-                    {paper.status}
-                  </span>
-
-
-                  <span>
-
-                    <button
-                      disabled={paper.status !== "RELEASED"}
-                      onClick={() =>
-                        alert(
-                          `Paper ${paper.paper_id} selected. Secure viewer will be added next.`
-                        )
-                      }
-                    >
-                      View Paper
-                    </button>
-
-                  </span>
-
+                <div className="paper-table-header">
+                  <span>Exam</span>
+                  <span>Questions</span>
+                  <span>Release Time</span>
+                  <span>Status</span>
+                  <span>Action</span>
                 </div>
 
-              ))}
+                {papers.map((paper) => (
 
-            </div>
+                  <div
+                    className="paper-table-row"
+                    key={paper.assignment_id}
+                  >
 
-          )}
+                    <span>
+                      <strong>
+                        {paper.exam_name ||
+                          "Exam Paper"}
+                      </strong>
+                    </span>
+
+                    <span>
+                      {paper.question_count}
+                    </span>
+
+                    <span>
+                      {new Date(
+                        paper.release_at
+                      ).toLocaleString()}
+                    </span>
+
+                    <span>
+                      {paper.status}
+                    </span>
+
+                    <span>
+
+                      <button
+                        disabled={
+                          paper.status !==
+                          "RELEASED"
+                        }
+                        onClick={() =>
+                          alert(
+                            `Paper ${paper.paper_id} selected. Secure viewer will be added next.`
+                          )
+                        }
+                      >
+                        View Paper
+                      </button>
+
+                    </span>
+
+                  </div>
+
+                ))}
+
+              </div>
+            )}
 
         </section>
 
@@ -373,7 +623,6 @@ function CenterOfficerDashboard({ user, onLogout }) {
   );
 }
 
-
 // ============================================================
 // MAIN APP
 // ============================================================
@@ -381,23 +630,30 @@ function CenterOfficerDashboard({ user, onLogout }) {
 function App() {
 
   const [user, setUser] = useState(() => {
-    const savedUser = localStorage.getItem("suraksh_user");
+
+    const savedUser =
+      localStorage.getItem(
+        "suraksh_user"
+      );
 
     return savedUser
       ? JSON.parse(savedUser)
       : null;
   });
 
-
   const [bank, setBank] = useState(null);
   const [questions, setQuestions] = useState([]);
   const [count, setCount] = useState(5);
-  const [name, setName] = useState("Question Paper");
+  const [name, setName] =
+    useState("Question Paper");
+
   const [paper, setPaper] = useState(null);
   const [status, setStatus] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [security, setSecurity] = useState(null);
+  const [loading, setLoading] =
+    useState(false);
 
+  const [security, setSecurity] =
+    useState(null);
 
   // ----------------------------------------------------------
   // UPLOAD QUESTION BANK
@@ -405,30 +661,41 @@ function App() {
 
   async function upload(e) {
 
-    const file = e.target.files[0];
+    const file =
+      e.target.files[0];
 
     if (!file) return;
 
     setLoading(true);
-    setStatus("Reading question bank...");
+    setStatus(
+      "Reading question bank..."
+    );
     setPaper(null);
     setSecurity(null);
 
     try {
 
-      const fd = new FormData();
+      const fd =
+        new FormData();
 
       fd.append("file", file);
 
-      const r = await axios.post(
-        `${API}/question-bank/upload`,
-        fd
-      );
+      const r =
+        await axios.post(
+          `${API}/question-bank/upload`,
+          fd
+        );
 
       setBank(r.data);
-      setQuestions(r.data.questions);
+      setQuestions(
+        r.data.questions
+      );
+
       setCount(
-        Math.min(5, r.data.question_count)
+        Math.min(
+          5,
+          r.data.question_count
+        )
       );
 
       setStatus(
@@ -439,7 +706,7 @@ function App() {
 
       setStatus(
         e.response?.data?.detail ||
-        "Could not process the file."
+          "Could not process the file."
       );
 
     } finally {
@@ -448,7 +715,6 @@ function App() {
 
     }
   }
-
 
   // ----------------------------------------------------------
   // GENERATE PAPER
@@ -478,14 +744,16 @@ function App() {
 
     try {
 
-      const r = await axios.post(
-        `${API}/exam/generate`,
-        {
-          bank_id: bank.bank_id,
-          number_of_questions: Number(count),
-          exam_name: name,
-        }
-      );
+      const r =
+        await axios.post(
+          `${API}/exam/generate`,
+          {
+            bank_id: bank.bank_id,
+            number_of_questions:
+              Number(count),
+            exam_name: name,
+          }
+        );
 
       setPaper(r.data);
 
@@ -497,7 +765,7 @@ function App() {
 
       setStatus(
         e.response?.data?.detail ||
-        "Generation failed."
+          "Generation failed."
       );
 
     } finally {
@@ -506,7 +774,6 @@ function App() {
 
     }
   }
-
 
   // ----------------------------------------------------------
   // SECURE PAPER
@@ -524,9 +791,10 @@ function App() {
 
     try {
 
-      const r = await axios.post(
-        `${API}/exam/${paper.paper_id}/secure`
-      );
+      const r =
+        await axios.post(
+          `${API}/exam/${paper.paper_id}/secure`
+        );
 
       setSecurity(r.data);
 
@@ -538,7 +806,7 @@ function App() {
 
       setStatus(
         e.response?.data?.detail ||
-        "Security processing failed."
+          "Security processing failed."
       );
 
     } finally {
@@ -547,7 +815,6 @@ function App() {
 
     }
   }
-
 
   // ----------------------------------------------------------
   // VERIFY PAPER
@@ -565,9 +832,10 @@ function App() {
 
     try {
 
-      const r = await axios.post(
-        `${API}/exam/${paper.paper_id}/verify`
-      );
+      const r =
+        await axios.post(
+          `${API}/exam/${paper.paper_id}/verify`
+        );
 
       setStatus(
         r.data.valid
@@ -579,7 +847,7 @@ function App() {
 
       setStatus(
         e.response?.data?.detail ||
-        "Verification failed."
+          "Verification failed."
       );
 
     } finally {
@@ -588,7 +856,6 @@ function App() {
 
     }
   }
-
 
   // ----------------------------------------------------------
   // SECURE DOWNLOAD
@@ -604,7 +871,6 @@ function App() {
     );
   }
 
-
   // ----------------------------------------------------------
   // PDF
   // ----------------------------------------------------------
@@ -618,22 +884,25 @@ function App() {
 
     try {
 
-      const r = await axios.post(
-        `${API}/exam/${paper.paper_id}/generate-pdf`
-      );
+      const r =
+        await axios.post(
+          `${API}/exam/${paper.paper_id}/generate-pdf`
+        );
 
       window.open(
         `http://localhost:8000${r.data.download_url}`,
         "_blank"
       );
 
-      setStatus("PDF generated successfully.");
+      setStatus(
+        "PDF generated successfully."
+      );
 
     } catch (e) {
 
       setStatus(
         e.response?.data?.detail ||
-        "PDF generation failed."
+          "PDF generation failed."
       );
 
     } finally {
@@ -643,36 +912,50 @@ function App() {
     }
   }
 
-
   // ----------------------------------------------------------
   // LOGOUT
   // ----------------------------------------------------------
 
   function logout() {
 
-    localStorage.removeItem("suraksh_token");
-    localStorage.removeItem("suraksh_user");
+    localStorage.removeItem(
+      "suraksh_token"
+    );
 
-    delete axios.defaults.headers.common.Authorization;
+    localStorage.removeItem(
+      "suraksh_user"
+    );
+
+    delete axios
+      .defaults
+      .headers
+      .common
+      .Authorization;
 
     setUser(null);
   }
-
 
   // ----------------------------------------------------------
   // LOGIN PAGE
   // ----------------------------------------------------------
 
   if (!user) {
-    return <Login onLogin={setUser} />;
+    return (
+      <Login
+        onLogin={setUser}
+      />
+    );
   }
-
 
   // ----------------------------------------------------------
   // CENTER OFFICER
   // ----------------------------------------------------------
 
-  if (user.role === "CENTER_OFFICER") {
+  if (
+    user.role ===
+    "CENTER_OFFICER"
+  ) {
+
     return (
       <CenterOfficerDashboard
         user={user}
@@ -680,7 +963,6 @@ function App() {
       />
     );
   }
-
 
   // ----------------------------------------------------------
   // CONTROLLER DASHBOARD
@@ -694,14 +976,17 @@ function App() {
 
         <div>
           <h1>Suraksh</h1>
-          <p>Secure Question Paper System</p>
+          <p>
+            Secure Question Paper System
+          </p>
         </div>
-
 
         <div className="user-area">
 
           <div className="user-info">
-            <strong>{user.username}</strong>
+            <strong>
+              {user.username}
+            </strong>
           </div>
 
           <button
@@ -715,15 +1000,17 @@ function App() {
 
       </header>
 
-
       <main>
 
         <section className="card">
 
-          <h2>1. Upload Question Bank</h2>
+          <h2>
+            1. Upload Question Bank
+          </h2>
 
           <p>
-            Upload a PPTX or PDF containing your existing questions.
+            Upload a PPTX or PDF containing
+            your existing questions.
           </p>
 
           <input
@@ -732,7 +1019,6 @@ function App() {
             onChange={upload}
           />
 
-
           {bank && (
 
             <div className="success">
@@ -740,20 +1026,21 @@ function App() {
               <b>{bank.filename}</b>
 
               <span>
-                {questions.length} questions detected
+                {questions.length}
+                {" "}
+                questions detected
               </span>
 
             </div>
-
           )}
 
         </section>
 
-
         <section className="card">
 
-          <h2>2. Generate Question Paper</h2>
-
+          <h2>
+            2. Generate Question Paper
+          </h2>
 
           <label>
 
@@ -768,7 +1055,6 @@ function App() {
 
           </label>
 
-
           <label>
 
             Number of Questions
@@ -776,21 +1062,24 @@ function App() {
             <input
               type="number"
               min="1"
-              max={questions.length || 1}
+              max={
+                questions.length || 1
+              }
               value={count}
               onChange={(e) =>
-                setCount(Number(e.target.value))
+                setCount(
+                  Number(e.target.value)
+                )
               }
             />
 
           </label>
 
-
           <p className="hint">
-            Questions are randomly selected from the entire
-            uploaded question bank and shown in a random order.
+            Questions are randomly selected
+            from the entire uploaded question
+            bank and shown in a random order.
           </p>
-
 
           <button
             disabled={!bank || loading}
@@ -803,57 +1092,64 @@ function App() {
 
         </section>
 
-
         {questions.length > 0 && (
 
           <section className="card">
 
-            <h2>Questions Found in File</h2>
+            <h2>
+              Questions Found in File
+            </h2>
 
             <div className="list">
 
-              {questions.map((q, i) => (
+              {questions.map(
+                (q, i) => (
 
-                <FormattedQuestion
-                  key={q.id}
-                  number={i + 1}
-                  question={{
-                    text: q.text,
-                    formatted: q.formatted,
-                  }}
-                />
+                  <FormattedQuestion
+                    key={q.id}
+                    number={i + 1}
+                    question={{
+                      text: q.text,
+                      formatted:
+                        q.formatted,
+                    }}
+                  />
 
-              ))}
+                )
+              )}
 
             </div>
 
           </section>
-
         )}
-
 
         {paper && (
 
           <section className="card">
 
-            <h2>3. Generated Question Paper</h2>
+            <h2>
+              3. Generated Question Paper
+            </h2>
 
             <div className="paper">
 
-              <h3>{paper.exam_name}</h3>
+              <h3>
+                {paper.exam_name}
+              </h3>
 
-              {paper.questions.map((q) => (
+              {paper.questions.map(
+                (q) => (
 
-                <FormattedQuestion
-                  key={q.number}
-                  number={q.number}
-                  question={q}
-                />
+                  <FormattedQuestion
+                    key={q.number}
+                    number={q.number}
+                    question={q}
+                  />
 
-              ))}
+                )
+              )}
 
             </div>
-
 
             <div className="button-row">
 
@@ -864,7 +1160,6 @@ function App() {
                 Generate PDF
               </button>
 
-
               <button
                 disabled={loading}
                 onClick={securePaper}
@@ -874,7 +1169,6 @@ function App() {
 
             </div>
 
-
             {security && (
 
               <div className="security-panel">
@@ -883,36 +1177,30 @@ function App() {
                   Security Processing Complete
                 </h3>
 
-
                 <p>
                   <b>Encryption:</b>{" "}
                   {security.encryption_algorithm}
                 </p>
-
 
                 <p>
                   <b>Hash:</b>{" "}
                   {security.hash}
                 </p>
 
-
                 <p>
                   <b>Signature:</b>{" "}
                   {security.signature_algorithm}
                 </p>
-
 
                 <p>
                   <b>Storage:</b>{" "}
                   {security.storage}
                 </p>
 
-
                 <p>
                   <b>Metadata:</b>{" "}
                   {security.metadata}
                 </p>
-
 
                 <div className="button-row">
 
@@ -922,7 +1210,6 @@ function App() {
                   >
                     Verify Integrity
                   </button>
-
 
                   <button
                     disabled={loading}
@@ -934,15 +1221,12 @@ function App() {
                 </div>
 
               </div>
-
             )}
 
           </section>
-
         )}
 
       </main>
-
 
       {status && (
 
@@ -955,7 +1239,6 @@ function App() {
     </div>
   );
 }
-
 
 // ============================================================
 // REACT START
