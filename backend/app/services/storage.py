@@ -1,70 +1,74 @@
-from pathlib import Path
-from typing import Optional
+import httpx
 
 from ..config import settings
 
-try:
-    from minio import Minio
-    from minio.error import S3Error
-except ImportError:  # pragma: no cover
-    Minio = None
-    S3Error = Exception
-
 
 class SecureObjectStorage:
-    """MinIO storage with a local fallback for development/testing."""
+    """Supabase Storage for encrypted question papers."""
 
     def __init__(self):
-        self.local_dir = Path(settings.storage_dir) / "secure_objects"
-        self.local_dir.mkdir(parents=True, exist_ok=True)
-        self.client = None
-        self.bucket = settings.minio_bucket
-        if Minio is not None:
-            try:
-                client = Minio(
-                    settings.minio_endpoint,
-                    access_key=settings.minio_access_key,
-                    secret_key=settings.minio_secret_key,
-                    secure=settings.minio_secure,
-                )
-                if not client.bucket_exists(self.bucket):
-                    client.make_bucket(self.bucket)
-                self.client = client
-            except Exception:
-                self.client = None
+        
+        
+        self.bucket = settings.supabase_bucket
+        self.base_url = f"{settings.supabase_url}/storage/v1/object"
+
+        self.headers = {
+            "Authorization": f"Bearer {settings.supabase_key}",
+            "apikey": settings.supabase_key,
+        }
 
     @property
     def mode(self):
-        return "minio" if self.client else "local"
+        return "supabase-storage"
 
-    def put(self, object_name: str, data: bytes, content_type: str = "application/octet-stream"):
-        if self.client:
-            from io import BytesIO
-            self.client.put_object(
-                self.bucket,
-                object_name,
-                BytesIO(data),
-                length=len(data),
-                content_type=content_type,
-            )
-            return f"minio://{self.bucket}/{object_name}"
-        path = self.local_dir / object_name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
-        return str(path)
+    def put(
+        self,
+        object_name: str,
+        data: bytes,
+        content_type: str = "application/octet-stream",
+    ):
+        url = f"{self.base_url}/{self.bucket}/{object_name}"
+
+        response = httpx.post(
+            url,
+            headers={
+                **self.headers,
+                "Content-Type": content_type,
+                "x-upsert": "true",
+            },
+            content=data,
+            timeout=30.0,
+        )
+
+        response.raise_for_status()
+
+        return f"supabase://{self.bucket}/{object_name}"
 
     def get(self, object_name: str) -> bytes:
-        if self.client:
-            response = self.client.get_object(self.bucket, object_name)
-            try:
-                return response.read()
-            finally:
-                response.close()
-                response.release_conn()
-        return (self.local_dir / object_name).read_bytes()
+        url = f"{self.base_url}/{self.bucket}/{object_name}"
+
+        response = httpx.get(
+            url,
+            headers=self.headers,
+            timeout=30.0,
+        )
+
+        response.raise_for_status()
+
+        return response.content
 
     def delete(self, object_name: str):
-        if self.client:
-            self.client.remove_object(self.bucket, object_name)
-        else:
-            (self.local_dir / object_name).unlink(missing_ok=True)
+        url = f"{self.base_url}/{self.bucket}"
+
+        response = httpx.request(
+            "DELETE",
+            url,
+            headers={
+                **self.headers,
+                "Content-Type": "application/json",
+            },
+            json={"prefixes": [object_name]},
+            timeout=30.0,
+        )
+
+        response.raise_for_status()

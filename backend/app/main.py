@@ -219,7 +219,7 @@ def verify_secure_paper(paper_id: str):
     if not record:
         raise HTTPException(404, "Secure paper metadata not found.")
     try:
-        encrypted_bytes = object_storage.get(record["minio_object"])
+        encrypted_bytes = object_storage.get(record["storage_path"])
         result = security.verify_package(encrypted_bytes, record["metadata"])
         audit.record({
             "event": "PAPER_VERIFIED",
@@ -239,7 +239,7 @@ def secure_download(paper_id: str):
     if not record:
         raise HTTPException(404, "Secure paper not found.")
     try:
-        encrypted_bytes = object_storage.get(record["minio_object"])
+        encrypted_bytes = object_storage.get(record["storage_path"])
         pdf_bytes = security.decrypt_pdf(encrypted_bytes, record["metadata"])
         output = ROOT / f"TEMP_DECRYPTED_{paper_id}.pdf"
         output.write_bytes(pdf_bytes)

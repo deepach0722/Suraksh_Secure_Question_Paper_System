@@ -8,6 +8,6 @@ python-pptx
 pymupdf
 reportlab
 cryptography
-minio
+
 psycopg[binary]
 httpx

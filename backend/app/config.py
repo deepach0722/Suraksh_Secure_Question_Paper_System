@@ -5,16 +5,17 @@ class Settings(BaseSettings):
     storage_dir: str = "./storage"
     cors_origins: str = "http://localhost:5173"
 
-    minio_endpoint: str = "localhost:9000"
-    minio_access_key: str = "minioadmin"
-    minio_secret_key: str = "minioadmin"
-    minio_secure: bool = False
-    minio_bucket: str = "question-papers"
+    supabase_url: str
+    supabase_key: str
+    supabase_bucket: str = "encrypted-papers"
 
-    postgres_dsn: str = "postgresql://suraksh:suraksh@localhost:5432/suraksh"
+    postgres_dsn: str
     fabric_audit_url: str = ""
 
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        extra="ignore"
+    )
 
 
 settings = Settings()
