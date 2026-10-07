@@ -6,3 +6,4 @@ node_modules/
 backend/storage/*
 !backend/storage/keys/
 backend/storage/keys/*.pem
+backend/venv/
