@@ -5,6 +5,11 @@ from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+import psycopg
+
+from fastapi import Depends
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from .services.auth import verify_password, create_access_token, decode_access_token
 
 from .config import settings
 from .services.audit import AuditService
@@ -19,19 +24,65 @@ from .services.storage import SecureObjectStorage
 
 ROOT = Path(settings.storage_dir)
 ROOT.mkdir(parents=True, exist_ok=True)
+
 (ROOT / "keys").mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Suraksh Secure Question Paper System", version="4.0.0")
+
+app = FastAPI(
+    title="Suraksh Secure Question Paper System",
+    version="4.0.0"
+)
+security_scheme = HTTPBearer()
+
+
+security_scheme = HTTPBearer()
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials = Depends(security_scheme)
+):
+    try:
+        return decode_access_token(credentials.credentials)
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired token"
+        )
+
+
+def require_role(required_role: str):
+    def role_checker(current_user=Depends(get_current_user)):
+        if current_user["role"] != required_role:
+            raise HTTPException(
+                status_code=403,
+                detail="Access denied"
+            )
+        return current_user
+
+    return role_checker
+
+    try:
+        return decode_access_token(credentials.credentials)
+    except Exception:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired token"
+        )
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[x.strip() for x in settings.cors_origins.split(",")],
+    allow_origins=[
+        x.strip()
+        for x in settings.cors_origins.split(",")
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+
 question_banks = {}
 generated_papers = {}
+
 security = SecurityManager(str(ROOT / "keys"))
 object_storage = SecureObjectStorage()
 metadata_store = MetadataStore()
@@ -50,104 +101,277 @@ def health():
         "status": "ok",
         "storage": object_storage.mode,
         "metadata": metadata_store.mode,
-        "audit": "hyperledger-fabric" if settings.fabric_audit_url else "local-audit-fallback",
+        "audit": (
+            "hyperledger-fabric"
+            if settings.fabric_audit_url
+            else "local-audit-fallback"
+        ),
     }
 
-
+@app.get("/api/auth/me")
+def get_me(current_user=Depends(get_current_user)):
+    return {
+        "user": current_user
+    }
 @app.post("/api/question-bank/upload")
-async def upload_question_bank(file: UploadFile = File(...)):
+async def upload_question_bank(
+    file: UploadFile = File(...),
+    current_user=Depends(require_role("CONTROLLER"))
+):
     if not file.filename:
         raise HTTPException(400, "No file selected.")
+
     ext = Path(file.filename).suffix.lower()
+
     if ext not in [".pptx", ".pdf"]:
-        raise HTTPException(400, "Only PPTX and PDF files are supported.")
+        raise HTTPException(
+            400,
+            "Only PPTX and PDF files are supported."
+        )
+
     bank_id = uuid4().hex
     file_path = ROOT / f"{bank_id}{ext}"
+
     file_path.write_bytes(await file.read())
+
     try:
         raw, questions = extract_questions(str(file_path))
+
     except Exception as e:
         file_path.unlink(missing_ok=True)
-        raise HTTPException(400, f"Could not process file: {e}")
+        raise HTTPException(
+            400,
+            f"Could not process file: {e}"
+        )
+
     if not questions:
         file_path.unlink(missing_ok=True)
-        raise HTTPException(400, "No numbered questions were detected. Use formats such as 1., 2., 3. ...")
+        raise HTTPException(
+            400,
+            "No numbered questions were detected. "
+            "Use formats such as 1., 2., 3. ..."
+        )
+
     question_banks[bank_id] = {
         "filename": file.filename,
         "path": str(file_path),
         "raw_text": raw,
         "questions": questions,
     }
-    return {"bank_id": bank_id, "filename": file.filename, "question_count": len(questions), "questions": questions}
+
+    return {
+        "bank_id": bank_id,
+        "filename": file.filename,
+        "question_count": len(questions),
+        "questions": questions,
+    }
 
 
 @app.get("/api/question-bank/{bank_id}/questions")
-def get_questions(bank_id: str):
+def get_questions(
+    bank_id: str,
+    current_user=Depends(require_role("CONTROLLER"))
+):
     bank = question_banks.get(bank_id)
+
     if not bank:
-        raise HTTPException(404, "Question bank not found.")
-    return {"count": len(bank["questions"]), "questions": bank["questions"]}
+        raise HTTPException(
+            404,
+            "Question bank not found."
+        )
+
+    return {
+        "count": len(bank["questions"]),
+        "questions": bank["questions"],
+    }
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/auth/login")
+def login(data: LoginRequest):
+    with psycopg.connect(settings.postgres_dsn) as conn:
+        row = conn.execute(
+            """
+            SELECT id, username, password_hash, role, center_id, is_active
+            FROM users
+            WHERE username = %s
+            """,
+            (data.username,),
+        ).fetchone()
+
+    if not row:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid username or password",
+        )
+
+    user_id, username, password_hash, role, center_id, is_active = row
+
+    if not is_active:
+        raise HTTPException(
+            status_code=403,
+            detail="User account is inactive",
+        )
+
+    if not verify_password(data.password, password_hash):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid username or password",
+        )
+
+    token = create_access_token(
+        user_id=user_id,
+        username=username,
+        role=role,
+        center_id=center_id,
+    )
+
+    return {
+        "access_token": token,
+        "token_type": "bearer",
+        "user": {
+            "id": user_id,
+            "username": username,
+            "role": role,
+            "center_id": center_id,
+        },
+    }
 
 
 @app.post("/api/exam/generate")
-def generate_question_paper(request: GenerateRequest):
+def generate_question_paper(
+    request: GenerateRequest,
+    current_user=Depends(require_role("CONTROLLER"))
+):
     bank = question_banks.get(request.bank_id)
+
     if not bank:
-        raise HTTPException(404, "Question bank not found.")
+        raise HTTPException(
+            404,
+            "Question bank not found."
+        )
+
     try:
-        selected_numbers = select_questions(bank["questions"], request.number_of_questions)
+        selected_numbers = select_questions(
+            bank["questions"],
+            request.number_of_questions
+        )
+
     except ValueError as e:
         raise HTTPException(400, str(e))
-    selected_questions = [bank["questions"][n - 1]["text"] for n in selected_numbers]
+
+    selected_questions = [
+        bank["questions"][n - 1]["text"]
+        for n in selected_numbers
+    ]
+
     paper_id = uuid4().hex
+
     generated_papers[paper_id] = {
         "exam_name": request.exam_name,
         "questions": selected_questions,
         "source_numbers": selected_numbers,
     }
+
     return {
         "paper_id": paper_id,
         "exam_name": request.exam_name,
         "question_count": len(selected_questions),
         "questions": [
-            {"number": i + 1, "source_question": n, "text": q, "formatted": parse_question(q)}
-            for i, (n, q) in enumerate(zip(selected_numbers, selected_questions))
+            {
+                "number": i + 1,
+                "source_question": n,
+                "text": q,
+                "formatted": parse_question(q),
+            }
+            for i, (n, q) in enumerate(
+                zip(selected_numbers, selected_questions)
+            )
         ],
     }
 
 
 @app.post("/api/exam/{paper_id}/generate-pdf")
-def generate_question_paper_pdf(paper_id: str):
+def generate_question_paper_pdf(
+    paper_id: str,
+    current_user=Depends(require_role("CONTROLLER"))
+):
     paper = generated_papers.get(paper_id)
+
     if not paper:
-        raise HTTPException(404, "Generated paper not found.")
+        raise HTTPException(
+            404,
+            "Generated paper not found."
+        )
+
     pdf_path = ROOT / f"SURAKSH_{paper_id}.pdf"
-    generate_pdf(str(pdf_path), paper["exam_name"], paper["questions"])
+
+    generate_pdf(
+        str(pdf_path),
+        paper["exam_name"],
+        paper["questions"]
+    )
+
     paper["pdf_path"] = str(pdf_path)
-    return {"download_url": f"/api/exam/{paper_id}/download"}
+
+    return {
+        "download_url": f"/api/exam/{paper_id}/download"
+    }
 
 
 @app.get("/api/exam/{paper_id}/download")
-def download_pdf(paper_id: str):
+def download_pdf(
+    paper_id: str,
+    current_user=Depends(require_role("CONTROLLER"))
+):
     paper = generated_papers.get(paper_id)
+
     if not paper or "pdf_path" not in paper:
-        raise HTTPException(404, "PDF has not been generated.")
-    return FileResponse(paper["pdf_path"], media_type="application/pdf", filename="Suraksh_Question_Paper.pdf")
+        raise HTTPException(
+            404,
+            "PDF has not been generated."
+        )
+
+    return FileResponse(
+        paper["pdf_path"],
+        media_type="application/pdf",
+        filename="Suraksh_Question_Paper.pdf"
+    )
 
 
 @app.post("/api/exam/{paper_id}/secure")
-def secure_question_paper(paper_id: str):
+def secure_question_paper(
+    paper_id: str,
+    current_user=Depends(require_role("CONTROLLER"))
+):
     """Encrypt, hash, sign, wrap AES key, store, and audit a generated PDF."""
+
     paper = generated_papers.get(paper_id)
+
     if not paper:
-        raise HTTPException(404, "Generated paper not found.")
+        raise HTTPException(
+            404,
+            "Generated paper not found."
+        )
+
     if "pdf_path" not in paper:
         pdf_path = ROOT / f"SURAKSH_{paper_id}.pdf"
-        generate_pdf(str(pdf_path), paper["exam_name"], paper["questions"])
+
+        generate_pdf(
+            str(pdf_path),
+            paper["exam_name"],
+            paper["questions"]
+        )
+
         paper["pdf_path"] = str(pdf_path)
 
     try:
-        plain_bytes = Path(paper["pdf_path"]).read_bytes()
+        plain_bytes = Path(
+            paper["pdf_path"]
+        ).read_bytes()
+
         encrypted_bytes, secure_metadata = security.secure_pdf(
             plain_bytes,
             paper_id,
@@ -157,8 +381,16 @@ def secure_question_paper(paper_id: str):
                 "source_numbers": paper["source_numbers"],
             },
         )
-        object_name = f"{paper_id}/encrypted_question_paper.bin"
-        storage_ref = object_storage.put(object_name, encrypted_bytes)
+
+        object_name = (
+            f"{paper_id}/encrypted_question_paper.bin"
+        )
+
+        storage_ref = object_storage.put(
+            object_name,
+            encrypted_bytes
+        )
+
         secure_metadata["storage_reference"] = storage_ref
         secure_metadata["object_name"] = object_name
 
@@ -170,6 +402,7 @@ def secure_question_paper(paper_id: str):
             object_name,
             secure_metadata,
         )
+
         audit_result = audit.record(
             {
                 "event": "PAPER_SECURED",
@@ -178,72 +411,220 @@ def secure_question_paper(paper_id: str):
                 "storage_reference": storage_ref,
             }
         )
+
         # Remove plaintext after successful secure storage.
-        Path(paper["pdf_path"]).unlink(missing_ok=True)
+        Path(paper["pdf_path"]).unlink(
+            missing_ok=True
+        )
+
         paper["secured"] = True
+
         return {
             "paper_id": paper_id,
             "status": "secured",
             "storage": object_storage.mode,
             "metadata": metadata_store.mode,
             "hash": secure_metadata["sha256_hash"],
-            "signature_algorithm": secure_metadata["signature_algorithm"],
-            "encryption_algorithm": secure_metadata["encryption_algorithm"],
+            "signature_algorithm": secure_metadata[
+                "signature_algorithm"
+            ],
+            "encryption_algorithm": secure_metadata[
+                "encryption_algorithm"
+            ],
             "storage_reference": storage_ref,
             "audit": audit_result,
         }
+
     except Exception as exc:
-        raise HTTPException(500, f"Security processing failed: {exc}")
+        raise HTTPException(
+            500,
+            f"Security processing failed: {exc}"
+        )
 
-
+@app.get("/api/controller/test")
+def controller_test(
+    current_user=Depends(require_role("CONTROLLER"))
+):
+    return {
+        "message": "Controller access granted",
+        "user": current_user
+    }
 @app.get("/api/exam/{paper_id}/security")
-def get_security_metadata(paper_id: str):
+def get_security_metadata(
+    paper_id: str,
+    current_user=Depends(require_role("CONTROLLER"))
+):
     record = metadata_store.get(paper_id)
+
     if not record:
-        raise HTTPException(404, "Secure paper metadata not found.")
+        raise HTTPException(
+            404,
+            "Secure paper metadata not found."
+        )
+
     metadata = record["metadata"]
+
     return {
         "paper_id": paper_id,
         "exam_name": record["exam_name"],
-        "encryption_algorithm": metadata["encryption_algorithm"],
-        "hash_algorithm": metadata["hash_algorithm"],
-        "signature_algorithm": metadata["signature_algorithm"],
-        "sha256_hash": metadata["sha256_hash"],
-        "storage_reference": metadata["storage_reference"],
+        "encryption_algorithm": metadata[
+            "encryption_algorithm"
+        ],
+        "hash_algorithm": metadata[
+            "hash_algorithm"
+        ],
+        "signature_algorithm": metadata[
+            "signature_algorithm"
+        ],
+        "sha256_hash": metadata[
+            "sha256_hash"
+        ],
+        "storage_reference": metadata[
+            "storage_reference"
+        ],
     }
 
 
 @app.post("/api/exam/{paper_id}/verify")
-def verify_secure_paper(paper_id: str):
+def verify_secure_paper(
+    paper_id: str,
+    current_user=Depends(require_role("CONTROLLER"))
+):
     record = metadata_store.get(paper_id)
+
     if not record:
-        raise HTTPException(404, "Secure paper metadata not found.")
+        raise HTTPException(
+            404,
+            "Secure paper metadata not found."
+        )
+
     try:
-        encrypted_bytes = object_storage.get(record["storage_path"])
-        result = security.verify_package(encrypted_bytes, record["metadata"])
-        audit.record({
-            "event": "PAPER_VERIFIED",
-            "paper_id": paper_id,
-            "valid": result["valid"],
-            "sha256_hash": record["metadata"].get("sha256_hash"),
-        })
+        encrypted_bytes = object_storage.get(
+            record["storage_path"]
+        )
+
+        result = security.verify_package(
+            encrypted_bytes,
+            record["metadata"]
+        )
+
+        audit.record(
+            {
+                "event": "PAPER_VERIFIED",
+                "paper_id": paper_id,
+                "valid": result["valid"],
+                "sha256_hash": record["metadata"].get(
+                    "sha256_hash"
+                ),
+            }
+        )
+
         return result
+
     except Exception as exc:
-        raise HTTPException(500, f"Verification failed: {exc}")
+        raise HTTPException(
+            500,
+            f"Verification failed: {exc}"
+        )
 
 
 @app.get("/api/exam/{paper_id}/secure-download")
-def secure_download(paper_id: str):
+def secure_download(
+    paper_id: str,
+    current_user=Depends(require_role("CONTROLLER"))
+):
     """Verify signature/hash, decrypt in memory, and return the PDF to an authorized caller."""
+
     record = metadata_store.get(paper_id)
+
     if not record:
-        raise HTTPException(404, "Secure paper not found.")
+        raise HTTPException(
+            404,
+            "Secure paper not found."
+        )
+
     try:
-        encrypted_bytes = object_storage.get(record["storage_path"])
-        pdf_bytes = security.decrypt_pdf(encrypted_bytes, record["metadata"])
+        encrypted_bytes = object_storage.get(
+            record["storage_path"]
+        )
+
+        pdf_bytes = security.decrypt_pdf(
+            encrypted_bytes,
+            record["metadata"]
+        )
+
         output = ROOT / f"TEMP_DECRYPTED_{paper_id}.pdf"
+
         output.write_bytes(pdf_bytes)
-        audit.record({"event": "PAPER_DECRYPTED_FOR_DOWNLOAD", "paper_id": paper_id})
-        return FileResponse(output, media_type="application/pdf", filename="Suraksh_Question_Paper.pdf")
+
+        audit.record(
+            {
+                "event": "PAPER_DECRYPTED_FOR_DOWNLOAD",
+                "paper_id": paper_id,
+            }
+        )
+
+        return FileResponse(
+            output,
+            media_type="application/pdf",
+            filename="Suraksh_Question_Paper.pdf"
+        )
+
     except Exception as exc:
-        raise HTTPException(500, f"Secure download failed: {exc}")
+        raise HTTPException(
+            500,
+            f"Secure download failed: {exc}"
+        )
+@app.get("/api/center-officer/test")
+def center_officer_test(
+    current_user=Depends(require_role("CENTER_OFFICER"))
+):
+    return {
+        "message": "Center Officer access granted",
+        "user": current_user
+    }
+@app.get("/api/center/exam-papers")
+def get_center_exam_papers(
+    current_user=Depends(require_role("CENTER_OFFICER"))
+):
+    center_id = current_user.get("center_id")
+
+    if not center_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Center not assigned to this user"
+        )
+
+    with psycopg.connect(settings.postgres_dsn) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                pa.id,
+                pa.paper_id,
+                sp.exam_name,
+                sp.question_count,
+                pa.release_at,
+                pa.status
+            FROM paper_assignments pa
+            LEFT JOIN secure_papers sp
+                ON sp.paper_id = pa.paper_id
+            WHERE pa.center_id = %s
+            ORDER BY pa.release_at ASC
+            """,
+            (center_id,)
+        ).fetchall()
+
+    return {
+        "center_id": center_id,
+        "exam_papers": [
+            {
+                "assignment_id": row[0],
+                "paper_id": row[1],
+                "exam_name": row[2],
+                "question_count": row[3],
+                "release_at": row[4],
+                "status": row[5],
+            }
+            for row in rows
+        ],
+    }

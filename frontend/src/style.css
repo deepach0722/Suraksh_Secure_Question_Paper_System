@@ -28,3 +28,238 @@ button:disabled{opacity:.5}
 .button-row { display:flex; gap:12px; flex-wrap:wrap; margin-top:12px; }
 .security-panel { margin-top:18px; padding:16px; border:1px solid #cfe4d3; border-radius:10px; background:#f4fbf5; }
 .security-panel h3 { margin-top:0; }
+/* =========================
+   SURAKSH LOGIN PAGE
+   ========================= */
+
+.login-page {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 40px 20px;
+  background: #f8fafc;
+}
+
+.login-card {
+  width: 100%;
+  max-width: 430px;
+  background: #ffffff;
+  padding: 38px;
+  border: 1px solid #e2e8f0;
+  border-radius: 18px;
+  box-shadow: 0 12px 35px rgba(15, 23, 42, 0.08);
+}
+
+.login-brand {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-bottom: 32px;
+}
+
+.brand-mark {
+  width: 48px;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #2563eb;
+  color: #ffffff;
+  border-radius: 12px;
+  font-size: 24px;
+  font-weight: 700;
+}
+
+.login-brand h1 {
+  margin: 0;
+  font-size: 26px;
+  color: #0f172a;
+}
+
+.login-brand p {
+  margin: 3px 0 0;
+  color: #64748b;
+  font-size: 13px;
+}
+
+.login-heading {
+  margin-bottom: 24px;
+}
+
+.login-heading h2 {
+  margin: 0 0 7px;
+  font-size: 25px;
+  color: #0f172a;
+}
+
+.login-heading p {
+  margin: 0;
+  color: #64748b;
+  font-size: 14px;
+}
+
+.login-card label {
+  display: block;
+  margin-bottom: 18px;
+  color: #1e293b;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.login-card input {
+  width: 100%;
+  margin-top: 8px;
+  padding: 13px 14px;
+  border: 1px solid #cbd5e1;
+  border-radius: 9px;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 14px;
+  outline: none;
+}
+
+.login-card input:focus {
+  border-color: #2563eb;
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.10);
+}
+
+.password-wrap {
+  position: relative;
+}
+
+.password-wrap input {
+  padding-right: 75px;
+}
+
+.password-toggle {
+  position: absolute;
+  right: 8px;
+  top: 8px;
+  padding: 8px 10px;
+  background: transparent;
+  color: #2563eb;
+  font-size: 13px;
+}
+
+.password-toggle:hover {
+  background: #eff6ff;
+}
+
+.login-button {
+  width: 100%;
+  margin-top: 5px;
+  padding: 13px;
+  border-radius: 9px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.login-button:hover {
+  background: #1d4ed8;
+}
+
+.login-button:disabled {
+  opacity: 0.7;
+  cursor: not-allowed;
+}
+
+.login-error {
+  margin: -4px 0 15px;
+  padding: 10px 12px;
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  border-radius: 8px;
+  color: #b91c1c;
+  font-size: 13px;
+}
+
+.login-footer {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 25px;
+  color: #94a3b8;
+  font-size: 12px;
+}
+.app-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 20px;
+}
+
+.user-area {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+}
+
+.user-info {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+}
+
+.user-info strong {
+  color: #0f172a;
+  font-size: 14px;
+}
+
+.user-info span {
+  color: #64748b;
+  font-size: 12px;
+}
+
+.logout-button {
+  background: #ffffff;
+  color: #dc2626;
+  border: 1px solid #fecaca;
+  padding: 9px 14px;
+  border-radius: 8px;
+}
+
+.logout-button:hover {
+  background: #fef2f2;
+}
+.dashboard-title-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+}
+
+.paper-table {
+  margin-top: 20px;
+  border: 1px solid #E2E8F0;
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.paper-table-header,
+.paper-table-row {
+  display: grid;
+  grid-template-columns: 2fr 1fr 2fr 1fr 1.2fr;
+  gap: 16px;
+  align-items: center;
+  padding: 16px 18px;
+}
+
+.paper-table-header {
+  background: #EFF6FF;
+  color: #1E3A8A;
+  font-weight: 600;
+}
+
+.paper-table-row {
+  border-top: 1px solid #E2E8F0;
+  color: #1E293B;
+}
+
+.paper-table-row button {
+  width: auto;
+  min-width: 100px;
+}
