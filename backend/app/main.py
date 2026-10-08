@@ -1,6 +1,7 @@
 from pathlib import Path
 from uuid import uuid4
 import json
+from datetime import datetime,timezone
 from fastapi import File, UploadFile
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,7 +16,7 @@ from .services.face_service import (
 from fastapi import Depends
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from .services.auth import verify_password, create_access_token, decode_access_token
-
+from fastapi.responses import Response
 from .config import settings
 from .services.audit import AuditService
 from .services.extractor import extract_questions
@@ -98,7 +99,10 @@ class GenerateRequest(BaseModel):
     bank_id: str
     number_of_questions: int
     exam_name: str = "Question Paper"
-
+class PaperAssignmentRequest(BaseModel):
+    paper_id: str
+    center_id: int
+    release_at: datetime
 
 @app.get("/api/health")
 def health():
@@ -248,6 +252,7 @@ def login(data: LoginRequest):
 @app.post("/api/exam/generate")
 def generate_question_paper(
     request: GenerateRequest,
+    
     current_user=Depends(require_role("CONTROLLER"))
 ):
     bank = question_banks.get(request.bank_id)
@@ -454,6 +459,95 @@ def controller_test(
         "message": "Controller access granted",
         "user": current_user
     }
+@app.post("/api/controller/paper-assignments")
+def assign_paper_to_center(
+    data: PaperAssignmentRequest,
+    current_user=Depends(require_role("CONTROLLER")),
+):
+    if data.release_at.tzinfo is None:
+        raise HTTPException(
+            status_code=400,
+            detail="release_at must include timezone",
+        )
+
+    with psycopg.connect(settings.postgres_dsn) as conn:
+
+        # Check paper exists
+        paper = conn.execute(
+            """
+            SELECT paper_id
+            FROM secure_papers
+            WHERE paper_id = %s
+            """,
+            (data.paper_id,),
+        ).fetchone()
+
+        if not paper:
+            raise HTTPException(
+                status_code=404,
+                detail="Secure paper not found",
+            )
+
+        # Check center exists
+        center = conn.execute(
+            """
+            SELECT id, name, code
+            FROM exam_centers
+            WHERE id = %s
+              AND is_active = TRUE
+            """,
+            (data.center_id,),
+        ).fetchone()
+
+        if not center:
+            raise HTTPException(
+                status_code=404,
+                detail="Exam center not found",
+            )
+
+        # Create assignment
+        row = conn.execute(
+            """
+            INSERT INTO paper_assignments
+                (paper_id, center_id, release_at, status)
+            VALUES
+                (%s, %s, %s, 'SCHEDULED')
+            RETURNING id, paper_id, center_id, release_at, status
+            """,
+            (
+                data.paper_id,
+                data.center_id,
+                data.release_at,
+            ),
+        ).fetchone()
+
+        conn.commit()
+
+    audit.record(
+        {
+            "event": "PAPER_ASSIGNED",
+            "paper_id": data.paper_id,
+            "center_id": data.center_id,
+            "release_at": data.release_at.isoformat(),
+            "assigned_by": current_user.get("username"),
+        }
+    )
+
+    return {
+        "message": "Paper assigned successfully",
+        "assignment": {
+            "assignment_id": row[0],
+            "paper_id": row[1],
+            "center_id": row[2],
+            "release_at": row[3],
+            "status": row[4],
+        },
+        "center": {
+            "id": center[0],
+            "name": center[1],
+            "code": center[2],
+        },
+    }
 @app.get("/api/exam/{paper_id}/security")
 def get_security_metadata(
     paper_id: str,
@@ -580,6 +674,116 @@ def secure_download(
             500,
             f"Secure download failed: {exc}"
         )
+@app.get(
+    "/api/exam/{paper_id}/timed-release",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {
+                "application/pdf": {}
+            },
+            "description": "Decrypted question paper PDF"
+        }
+    }
+)
+def timed_release_download(
+    paper_id: str,
+    current_user=Depends(require_role("CENTER_OFFICER"))
+):
+
+    # 1. Get paper from secure_papers
+    with psycopg.connect(settings.postgres_dsn) as conn:
+        paper_row = conn.execute(
+            """
+            SELECT paper_id, storage_path, metadata
+            FROM secure_papers
+            WHERE paper_id = %s
+            """,
+            (paper_id,)
+        ).fetchone()
+
+    if not paper_row:
+        raise HTTPException(
+            status_code=404,
+            detail="Secure paper metadata not found."
+        )
+
+    paper_id_db, storage_path, metadata_json = paper_row
+
+    record = {
+        "paper_id": paper_id_db,
+        "storage_path": storage_path,
+        "metadata": metadata_json,
+    }
+
+    # 2. Check center assignment
+    center_id = current_user.get("center_id")
+
+    with psycopg.connect(settings.postgres_dsn) as conn:
+        assignment = conn.execute(
+            """
+            SELECT release_at, status
+            FROM paper_assignments
+            WHERE paper_id = %s
+              AND center_id = %s
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (paper_id, center_id)
+        ).fetchone()
+
+    if not assignment:
+        raise HTTPException(
+            status_code=403,
+            detail="Paper is not assigned to this center"
+        )
+
+    release_at, status = assignment
+
+    # 3. Release-time check
+    now = datetime.now(timezone.utc)
+
+    if release_at.tzinfo is None:
+        release_at = release_at.replace(tzinfo=timezone.utc)
+
+    if now < release_at:
+        seconds_remaining = int(
+            (release_at - now).total_seconds()
+        )
+
+        raise HTTPException(
+            status_code=423,
+            detail=f"Paper is time-locked. Available in {seconds_remaining} seconds."
+        )
+
+    # 4. Get encrypted PDF
+    encrypted_bytes = object_storage.get(
+        record["storage_path"]
+    )
+
+    # 5. Decrypt
+    pdf_bytes = security.decrypt_pdf(
+        encrypted_bytes,
+        record["metadata"]
+    )
+
+    # 6. Audit
+    audit.record({
+        "event": "PAPER_RELEASED",
+        "paper_id": paper_id,
+        "center_id": center_id,
+        "release_at": release_at.isoformat(),
+    })
+
+    # 7. Return PDF
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition":
+                "inline; filename=Suraksh_Question_Paper.pdf"
+        }
+    )   
 @app.get("/api/center-officer/test")
 def center_officer_test(
     current_user=Depends(require_role("CENTER_OFFICER"))

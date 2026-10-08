@@ -13,7 +13,7 @@ function Login({ onLogin }) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-
+  
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
 
@@ -443,51 +443,127 @@ function FormattedQuestion({ question, number }) {
 // ============================================================
 
 function CenterOfficerDashboard({ user, onLogout }) {
-  const [papers, setPapers] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
+  const [papers, setPapers] = React.useState([]);
+  const [loading, setLoading] = React.useState(true);
+  const [error, setError] = React.useState("");
 
-  async function loadPapers() {
+  const token = localStorage.getItem("suraksh_token");
+
+  const loadPapers = async () => {
     try {
       setLoading(true);
       setError("");
 
       const response = await axios.get(
-        `${API}/center/exam-papers`
+        `${API}/center/exam-papers`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
       );
 
-      setPapers(
-        response.data.exam_papers || []
-      );
-    } catch (e) {
+      setPapers(response.data.exam_papers || []);
+    } catch (err) {
+      console.error(err);
       setError(
-        e.response?.data?.detail ||
-          "Could not load assigned exam papers."
+        err.response?.data?.detail ||
+        "Unable to load assigned question papers."
       );
     } finally {
       setLoading(false);
     }
-  }
+  };
 
-  useEffect(() => {
+  React.useEffect(() => {
     loadPapers();
   }, []);
 
-  return (
-    <div className="app">
+  const viewSecurePaper = async (paper) => {
+    try {
+      if (!token) {
+        alert("Session expired. Please login again.");
+        return;
+      }
 
-      <header className="app-header">
+      const response = await axios.get(
+        `${API}/exam/${paper.paper_id}/timed-release`,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+          responseType: "blob",
+        }
+      );
+
+      const pdfBlob = new Blob(
+        [response.data],
+        { type: "application/pdf" }
+      );
+
+      const pdfUrl = window.URL.createObjectURL(pdfBlob);
+
+      window.open(pdfUrl, "_blank");
+
+      setTimeout(() => {
+        window.URL.revokeObjectURL(pdfUrl);
+      }, 60000);
+
+    } catch (err) {
+      console.error(err);
+
+      const status = err.response?.status;
+
+      if (status === 423) {
+        alert(
+          "Question paper is still locked. Please wait until the release time."
+        );
+      } else if (status === 403) {
+        alert(
+          "Access denied. This paper is not assigned to your examination center."
+        );
+      } else if (status === 404) {
+        alert("Question paper not found.");
+      } else {
+        alert("Unable to open the secure question paper.");
+      }
+    }
+  };
+
+  const formatDate = (date) => {
+    if (!date) return "Not available";
+
+    return new Date(date).toLocaleString();
+  };
+
+  return (
+    <div className="dashboard-container">
+
+      {/* HEADER */}
+      <div className="dashboard-header">
 
         <div>
-          <h1>Suraksh</h1>
-          <p>Secure Question Paper System</p>
+          <div className="dashboard-title">
+            Center Officer Dashboard
+          </div>
+
+          <div className="dashboard-subtitle">
+            Secure Examination Paper Access
+          </div>
         </div>
 
-        <div className="user-area">
+        <div className="dashboard-header-actions">
 
-          <div className="user-info">
-            <strong>{user.username}</strong>
-          </div>
+          <span className="secure-badge">
+            🔐 Secure Access
+          </span>
+
+          <button
+            className="secondary-button"
+            onClick={loadPapers}
+          >
+            ↻ Refresh
+          </button>
 
           <button
             className="logout-button"
@@ -498,126 +574,194 @@ function CenterOfficerDashboard({ user, onLogout }) {
 
         </div>
 
-      </header>
+      </div>
 
-      <main>
 
-        <section className="card">
+      {/* CENTER INFORMATION */}
+      <div className="center-info-card">
 
-          <h2>Center Officer Dashboard</h2>
+        <div>
+          <span className="info-label">
+            Officer
+          </span>
+
+          <strong>
+            {user?.username || "Center Officer"}
+          </strong>
+        </div>
+
+        <div>
+          <span className="info-label">
+            Center
+          </span>
+
+          <strong>
+            Center {user?.center_id || "-"}
+          </strong>
+        </div>
+
+        <div>
+          <span className="info-label">
+            Role
+          </span>
+
+          <strong>
+            CENTER OFFICER
+          </strong>
+        </div>
+
+      </div>
+
+
+      {/* ERROR */}
+      {error && (
+        <div className="error-card">
+          {error}
+        </div>
+      )}
+
+
+      {/* LOADING */}
+      {loading ? (
+        <div className="empty-card">
+          <div className="loading-spinner"></div>
 
           <p>
-            Welcome, <strong>{user.username}</strong>.
+            Loading assigned question papers...
           </p>
+        </div>
+      ) : papers.length === 0 ? (
 
-          <p className="hint">
-            View exam papers assigned to your
-            examination center.
-          </p>
+        /* EMPTY */
+        <div className="empty-card">
 
-        </section>
-
-        <section className="card">
-
-          <div className="dashboard-title-row">
-
-            <h2>Assigned Exam Papers</h2>
-
-            <button
-              onClick={loadPapers}
-              disabled={loading}
-            >
-              {loading
-                ? "Loading..."
-                : "Refresh"}
-            </button>
-
+          <div className="empty-icon">
+            📄
           </div>
 
-          {error && (
-            <div className="login-error">
-              {error}
-            </div>
-          )}
+          <h3>
+            No Question Papers Assigned
+          </h3>
 
-          {!loading &&
-            !error &&
-            papers.length === 0 && (
-              <div className="hint">
-                No exam papers assigned to this
-                center.
-              </div>
-            )}
+          <p>
+            No examination papers have been assigned
+            to this center yet.
+          </p>
 
-          {!loading &&
-            papers.length > 0 && (
+        </div>
 
-              <div className="paper-table">
+      ) : (
 
-                <div className="paper-table-header">
-                  <span>Exam</span>
-                  <span>Questions</span>
-                  <span>Release Time</span>
-                  <span>Status</span>
-                  <span>Action</span>
-                </div>
+        /* PAPERS */
+        <div className="papers-section">
 
-                {papers.map((paper) => (
+          <div className="section-heading">
+            Assigned Question Papers
+          </div>
 
-                  <div
-                    className="paper-table-row"
-                    key={paper.assignment_id}
-                  >
+          <div className="papers-grid">
 
-                    <span>
-                      <strong>
-                        {paper.exam_name ||
-                          "Exam Paper"}
-                      </strong>
-                    </span>
+            {papers.map((paper) => {
 
-                    <span>
-                      {paper.question_count}
-                    </span>
+              const released =
+                new Date(paper.release_at) <= new Date();
 
-                    <span>
-                      {new Date(
-                        paper.release_at
-                      ).toLocaleString()}
-                    </span>
+              return (
+                <div
+                  className="paper-card"
+                  key={paper.assignment_id}
+                >
 
-                    <span>
-                      {paper.status}
-                    </span>
+                  <div className="paper-card-top">
 
-                    <span>
+                    <div className="paper-icon">
+                      📄
+                    </div>
 
-                      <button
-                        disabled={
-                          paper.status !==
-                          "RELEASED"
-                        }
-                        onClick={() =>
-                          alert(
-                            `Paper ${paper.paper_id} selected. Secure viewer will be added next.`
-                          )
-                        }
-                      >
-                        View Paper
-                      </button>
-
+                    <span
+                      className={
+                        released
+                          ? "status-badge released"
+                          : "status-badge locked"
+                      }
+                    >
+                      {released
+                        ? "RELEASED"
+                        : "LOCKED"}
                     </span>
 
                   </div>
 
-                ))}
 
-              </div>
-            )}
+                  <h3>
+                    {paper.exam_name ||
+                      "Question Paper"}
+                  </h3>
 
-        </section>
 
-      </main>
+                  <div className="paper-details">
+
+                    <div>
+                      <span>
+                        Questions
+                      </span>
+
+                      <strong>
+                        {paper.question_count || "-"}
+                      </strong>
+                    </div>
+
+
+                    <div>
+                      <span>
+                        Release Time
+                      </span>
+
+                      <strong>
+                        {formatDate(
+                          paper.release_at
+                        )}
+                      </strong>
+                    </div>
+
+
+                    <div>
+                      <span>
+                        Paper ID
+                      </span>
+
+                      <strong className="paper-id">
+                        {paper.paper_id}
+                      </strong>
+                    </div>
+
+                  </div>
+
+
+                  <button
+                    className={
+                      released
+                          ? "view-paper-button"
+                          : "view-paper-button disabled"
+                      }
+                    disabled={!released}
+                    onClick={() => viewSecurePaper(paper)}
+                  >
+                      {released
+                        ? "🔓 View Secure Paper"
+                        : "🔒 Paper Not Released Yet"}
+                  </button>
+
+                </div>
+              );
+
+            })}
+
+          </div>
+
+        </div>
+
+      )}
 
     </div>
   );
@@ -646,7 +790,7 @@ function App() {
   const [count, setCount] = useState(5);
   const [name, setName] =
     useState("Question Paper");
-
+  const [showQuestionBank, setShowQuestionBank] = useState(false);
   const [paper, setPaper] = useState(null);
   const [status, setStatus] = useState("");
   const [loading, setLoading] =
@@ -680,16 +824,30 @@ function App() {
 
       fd.append("file", file);
 
-      const r =
-        await axios.post(
-          `${API}/question-bank/upload`,
-          fd
-        );
+      const token = localStorage.getItem("suraksh_token");
+
+if (!token) {
+  setStatus("Session expired. Please login again.");
+  return;
+}
+
+        const r =
+          await axios.post(
+            `${API}/question-bank/upload`,
+            fd,
+            {
+              headers: {
+                Authorization: `Bearer ${token}`,
+              },
+            }
+          );
 
       setBank(r.data);
       setQuestions(
         r.data.questions
       );
+
+      setShowQuestionBank(false);
 
       setCount(
         Math.min(
@@ -1020,19 +1178,27 @@ function App() {
           />
 
           {bank && (
+  <div className="success">
 
-            <div className="success">
+    <b>{bank.filename}</b>
 
-              <b>{bank.filename}</b>
+    <span>
+      {questions.length} questions detected
+    </span>
 
-              <span>
-                {questions.length}
-                {" "}
-                questions detected
-              </span>
+    <button
+      className="secondary-button"
+      onClick={() =>
+        setShowQuestionBank(!showQuestionBank)
+      }
+    >
+      {showQuestionBank
+        ? "Hide Question Bank"
+        : "👁 View Question Bank"}
+    </button>
 
-            </div>
-          )}
+  </div>
+)}
 
         </section>
 
