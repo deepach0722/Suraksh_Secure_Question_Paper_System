@@ -28,10 +28,28 @@ class AuditService:
             try:
                 response = httpx.post(settings.fabric_audit_url, json=payload, timeout=5)
                 response.raise_for_status()
-                return {"mode": "hyperledger-fabric", "record": payload}
+                mode = "hyperledger-fabric"
             except Exception as exc:
                 payload["fabric_error"] = str(exc)
+                mode = "local-audit-fallback"
+        else:
+            mode = "local-audit-fallback"
 
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(payload, separators=(",", ":")) + "\n")
-        return {"mode": "local-audit-fallback", "record": payload}
+        return {"mode": mode, "record": payload}
+
+    def list_events(self, limit: int | None = 300):
+        """Return the latest locally mirrored records for the master dashboard."""
+        if not self.path.exists():
+            return []
+
+        events = []
+        with self.path.open("r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    events.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+        latest = events[-limit:] if limit is not None else events
+        return list(reversed(latest))

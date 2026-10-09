@@ -3,6 +3,7 @@ __pycache__/
 .env
 .venv/
 node_modules/
+frontend/dist/
 backend/storage/*
 !backend/storage/keys/
 backend/storage/keys/*.pem
