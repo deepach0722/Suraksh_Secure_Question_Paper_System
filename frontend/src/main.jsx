@@ -190,11 +190,11 @@ function Login({ onLogin }) {
         password,
       });
 
-      const { access_token, user } = response.data;
+      const { pre_auth_token, user } = response.data;
 
-      loginTokenRef.current = access_token;
+      loginTokenRef.current = pre_auth_token;
       axios.defaults.headers.common.Authorization =
-        `Bearer ${access_token}`;
+        `Bearer ${pre_auth_token}`;
 
       setUserData(user);
       setNeedsFaceEnrollment(false);
@@ -307,11 +307,15 @@ function Login({ onLogin }) {
     );
 
     if (response.data.verified) {
+      loginTokenRef.current = response.data.access_token;
+      axios.defaults.headers.common.Authorization = `Bearer ${response.data.access_token}`;
       stopCamera();
       setFaceStep(false);
       completeLogin();
     } else {
-      setError("Face verification failed.");
+      setError(response.data.additional_match_required
+        ? "Additional face verification required. Capture a new frame and verify again."
+        : "Face verification failed.");
     }
 
   } catch (e) {
@@ -373,6 +377,14 @@ function Login({ onLogin }) {
     const enrollmentForm = new FormData();
     enrollmentForm.append("file", frames[2], "face-enrollment.jpg");
     await axios.post(`${API}/face/enroll`, enrollmentForm);
+    const verifyForm = new FormData();
+    verifyForm.append("file", frames[2], "face-verification.jpg");
+    const verification = await axios.post(`${API}/face/verify`, verifyForm);
+    if (!verification.data.verified || !verification.data.access_token) {
+      throw new Error("Face verification did not complete sign in.");
+    }
+    loginTokenRef.current = verification.data.access_token;
+    axios.defaults.headers.common.Authorization = `Bearer ${verification.data.access_token}`;
     stopCamera();
     setFaceStep(false);
     setNeedsFaceEnrollment(false);
@@ -913,6 +925,13 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
   const [openingPaperId, setOpeningPaperId] = React.useState("");
   const [error, setError] = React.useState("");
   const [currentTime, setCurrentTime] = React.useState(Date.now());
+  const monitorStreamRef = React.useRef(null);
+  const monitorTimerRef = React.useRef(null);
+  const monitorVideoRef = React.useRef(null);
+  const viewerWindowRef = React.useRef(null);
+  const monitoringBusyRef = React.useRef(false);
+  const monitorSessionRef = React.useRef(null);
+  const monitorLastSuccessRef = React.useRef(0);
 
   const token = localStorage.getItem("suraksh_token");
 
@@ -951,20 +970,130 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
     return () => window.clearInterval(timer);
   }, []);
 
+  const stopPaperMonitoring = React.useCallback((closeViewer = false) => {
+    if (monitorTimerRef.current) window.clearInterval(monitorTimerRef.current);
+    monitorTimerRef.current = null;
+    if (monitorStreamRef.current) monitorStreamRef.current.getTracks().forEach((track) => track.stop());
+    monitorStreamRef.current = null;
+    monitorVideoRef.current = null;
+    monitorSessionRef.current = null;
+    monitorLastSuccessRef.current = 0;
+    if (closeViewer && viewerWindowRef.current && !viewerWindowRef.current.closed) viewerWindowRef.current.close();
+    viewerWindowRef.current = null;
+  }, []);
+
+  React.useEffect(() => () => stopPaperMonitoring(true), [stopPaperMonitoring]);
+
+  async function captureMonitorFrame(video) {
+    const tracks = monitorStreamRef.current?.getVideoTracks?.() || [];
+    if (tracks.length === 0 || tracks.some((track) => track.readyState !== "live") || !video?.videoWidth || !video?.videoHeight) {
+      throw new Error("Camera unavailable during paper viewing.");
+    }
+    const canvas = document.createElement("canvas");
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+    if (!blob) throw new Error("Camera frame capture failed.");
+    return blob;
+  }
+
+  async function beginPaperMonitoring(paper) {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    monitorStreamRef.current = stream;
+    stream.getVideoTracks().forEach((track) => {
+      track.addEventListener("ended", () => {
+        if (monitorStreamRef.current !== stream) return;
+        void reportMonitoringFailure(paper.paper_id, "camera_disconnected", monitorSessionRef.current);
+        stopPaperMonitoring(true);
+        setError("Camera disconnected. Paper viewing was closed; verify again to reopen it.");
+      }, { once: true });
+    });
+    const video = document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    monitorVideoRef.current = video;
+    await video.play();
+    await new Promise((resolve, reject) => {
+      if (video.videoWidth) resolve();
+      else {
+        video.onloadedmetadata = resolve;
+        window.setTimeout(() => reject(new Error("Camera did not become ready.")), 8000);
+      }
+    });
+    const startForm = new FormData();
+    for (let i = 0; i < 3; i += 1) {
+      startForm.append("files", await captureMonitorFrame(video), `monitor-${i}.jpg`);
+      if (i < 2) await new Promise((resolve) => window.setTimeout(resolve, 450));
+    }
+    const start = await axios.post(`${API}/exam/${paper.paper_id}/monitoring/start`, startForm, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const sessionId = start.data.monitoring_session;
+    monitorSessionRef.current = sessionId;
+    monitorLastSuccessRef.current = Date.now();
+    monitorTimerRef.current = window.setInterval(async () => {
+      if (monitoringBusyRef.current) {
+        if (Date.now() - monitorLastSuccessRef.current > 10000) {
+          void reportMonitoringFailure(paper.paper_id, "stale_heartbeat", sessionId);
+          stopPaperMonitoring(true);
+          setError("Face monitoring heartbeat expired. Paper viewing was closed; verify again to reopen it.");
+        }
+        return;
+      }
+      if (!viewerWindowRef.current || viewerWindowRef.current.closed) {
+        stopPaperMonitoring(false);
+        return;
+      }
+      monitoringBusyRef.current = true;
+      try {
+        const form = new FormData();
+        form.append("file", await captureMonitorFrame(video), "monitor.jpg");
+        await axios.post(`${API}/exam/${paper.paper_id}/monitoring/check`, form, {
+          headers: { Authorization: `Bearer ${token}`, "X-Face-Monitor-Session": sessionId },
+          timeout: 5000,
+        });
+        monitorLastSuccessRef.current = Date.now();
+      } catch (monitorError) {
+        void reportMonitoringFailure(paper.paper_id, "capture_failed", sessionId);
+        stopPaperMonitoring(true);
+        setError(monitorError.response?.data?.detail || monitorError.message || "Face monitoring failed; paper viewing was closed.");
+      } finally {
+        monitoringBusyRef.current = false;
+      }
+    }, 5000);
+    return sessionId;
+  }
+
+  async function reportMonitoringFailure(paperId, reason, sessionId) {
+    try {
+      await axios.post(`${API}/exam/${paperId}/monitoring/failure`, {
+        reason,
+        monitoring_session: sessionId || null,
+      }, { headers: { Authorization: `Bearer ${token}` }, timeout: 3000 });
+    } catch {
+      // The browser still closes the viewer; the backend lease expires fail-closed.
+    }
+  }
+
   const visiblePapers = paperId
     ? papers.filter((paper) => String(paper.paper_id) === paperId)
     : papers;
 
   const viewSecurePaper = async (paper) => {
+    stopPaperMonitoring(true);
     const viewerWindow = window.open("about:blank", "_blank");
     if (!viewerWindow) {
       alert("Allow pop-ups to open the secure paper.");
       return;
     }
+    viewerWindowRef.current = viewerWindow;
     viewerWindow.opener = null;
     viewerWindow.document.title = "Opening secure paper…";
     viewerWindow.document.body.innerHTML = "<p style='font:16px sans-serif;padding:24px'>Opening secure paper…</p>";
 
+    let monitorSession = null;
     try {
       if (!token) {
         viewerWindow.close();
@@ -973,11 +1102,15 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
       }
 
       setOpeningPaperId(paper.paper_id);
+      const releaseTime = paper.release_at ? new Date(paper.release_at).getTime() : 0;
+      const isReleased = !releaseTime || Date.now() >= releaseTime;
+      monitorSession = isReleased ? await beginPaperMonitoring(paper) : null;
       const response = await axios.get(
         `${API}/exam/${paper.paper_id}/timed-release`,
         {
           headers: {
             Authorization: `Bearer ${token}`,
+            ...(monitorSession ? { "X-Face-Monitor-Session": monitorSession } : {}),
           },
           responseType: "blob",
         }
@@ -1020,6 +1153,12 @@ function CenterOfficerDashboard({ user, onLogout, paperId }) {
 
     } catch (err) {
       console.error(err);
+      const releaseTime = paper.release_at ? new Date(paper.release_at).getTime() : 0;
+      if (!releaseTime || Date.now() >= releaseTime) {
+        const cameraPermissionDenied = ["NotAllowedError", "PermissionDeniedError", "SecurityError"].includes(err.name);
+        void reportMonitoringFailure(paper.paper_id, cameraPermissionDenied ? "camera_permission_denied" : "capture_failed", monitorSession);
+      }
+      stopPaperMonitoring(true);
       viewerWindow.close();
 
       const status = err.response?.status;
@@ -1563,12 +1702,19 @@ function App() {
   });
 
   const [bank, setBank] = useState(null);
+  const [pendingUploadFile, setPendingUploadFile] = useState(null);
+  const [extractionPreview, setExtractionPreview] = useState(null);
   const [questions, setQuestions] = useState([]);
   const [count, setCount] = useState(5);
+  const [selectedTopics, setSelectedTopics] = useState([]);
+  const [bloomDistribution, setBloomDistribution] = useState({});
   const [name, setName] =
     useState("Question Paper");
   const [showQuestionBank, setShowQuestionBank] = useState(false);
+  const [manualReviewInputs, setManualReviewInputs] = useState({});
   const [paper, setPaper] = useState(null);
+  const [recentPapers, setRecentPapers] = useState([]);
+  const [paperListRevision, setPaperListRevision] = useState(0);
   const [status, setStatus] = useState("");
   const [loading, setLoading] =
     useState(false);
@@ -1577,21 +1723,45 @@ function App() {
     useState(null);
   const [releaseAt, setReleaseAt] = useState("");
 
+  useEffect(() => {
+    if (!user) return;
+    axios.get(`${API}/exam/generated-papers`)
+      .then((response) => setRecentPapers(response.data.papers || []))
+      .catch(() => setRecentPapers([]));
+  }, [user, paperListRevision]);
+
   // ----------------------------------------------------------
   // UPLOAD QUESTION BANK
   // ----------------------------------------------------------
 
   async function upload(e) {
-
-    const file =
-      e.target.files[0];
-
+    const file = e.target.files?.[0];
     if (!file) return;
-
     setLoading(true);
-    setStatus(
-      "Reading question bank..."
-    );
+    setStatus("Inspecting pages and extracting question candidates for review...");
+    setPendingUploadFile(file);
+    setExtractionPreview(null);
+    try {
+      const fd = new FormData();
+      fd.append("file", file);
+      const r = await axios.post(`${API}/question-bank/preview`, fd);
+      setExtractionPreview(r.data);
+      const report = r.data.report;
+      setStatus(`${report.accepted_questions} question candidates extracted from ${report.pages_processed} pages. Review the report before classification.`);
+    } catch (e) {
+      setPendingUploadFile(null);
+      setStatus(e.response?.data?.detail || "Could not inspect this file.");
+    } finally {
+      setLoading(false);
+      e.target.value = "";
+    }
+  }
+
+  async function confirmUpload() {
+    const file = pendingUploadFile;
+    if (!file) return;
+    setLoading(true);
+    setStatus("Securing the source and starting question classification...");
     setPaper(null);
     setSecurity(null);
     setReleaseAt("");
@@ -1622,11 +1792,16 @@ if (!token) {
           );
 
       setBank(r.data);
+      setPendingUploadFile(null);
+      setExtractionPreview(null);
       setQuestions(
         r.data.questions
       );
+      setManualReviewInputs({});
+      setSelectedTopics([]);
+      setBloomDistribution({});
 
-      setShowQuestionBank(false);
+      setShowQuestionBank(true);
 
       setCount(
         Math.min(
@@ -1635,21 +1810,65 @@ if (!token) {
         )
       );
 
-      setStatus(
-        `${r.data.question_count} questions detected.`
-      );
+      setStatus(r.data.held_count
+        ? `${r.data.question_count} questions extracted; ${r.data.held_count} need classification retry or evidence-backed manual review before generation.`
+        : `${r.data.question_count} questions extracted; ${r.data.approved_count} approved for paper generation.`);
 
     } catch (e) {
 
-      setStatus(
-        e.response?.data?.detail ||
-          "Could not process the file."
-      );
+      const detail = e.response?.data?.detail;
+      setStatus(typeof detail === "string" ? detail : (detail?.message || "Could not process the file."));
 
     } finally {
 
       setLoading(false);
 
+    }
+  }
+
+  function updateManualReview(questionId, field, value) {
+    setManualReviewInputs((previous) => ({
+      ...previous,
+      [questionId]: { ...(previous[questionId] || {}), [field]: value },
+    }));
+  }
+
+  async function approveManualQuestion(question) {
+    const review = manualReviewInputs[question.question_id] || {};
+    const evidence = (review.evidence || "").split("\n").map((line) => line.trim()).filter(Boolean);
+    setLoading(true);
+    try {
+      const response = await axios.post(
+        `${API}/question-bank/${bank.bank_id}/questions/${question.question_id}/review-approve`,
+        { bloom_level: review.bloom_level, evidence, note: review.note, topic: review.topic?.trim() || null },
+      );
+      setQuestions((previous) => previous.map((item) =>
+        item.question_id === question.question_id ? response.data.question : item));
+      setBank((previous) => previous ? { ...previous, ...response.data.bank } : previous);
+      setStatus(`Question ${question.id} manually reviewed and approved as ${response.data.question.bloom_level}.`);
+      setManualReviewInputs((previous) => { const next = { ...previous }; delete next[question.question_id]; return next; });
+    } catch (error) {
+      setStatus(error.response?.data?.detail || "Could not save the manual question review.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function retryQuestionClassification(question) {
+    setLoading(true);
+    try {
+      const response = await axios.post(
+        `${API}/question-bank/${bank.bank_id}/questions/${question.question_id}/reclassify`,
+      );
+      setQuestions((previous) => previous.map((item) =>
+        item.question_id === question.question_id ? response.data.question : item));
+      setStatus(response.data.status === "APPROVED"
+        ? `Classification verified as ${response.data.question.bloom_level}.`
+        : `Question remains on HOLD: ${response.data.hold_reason || "verification is still required"}`);
+    } catch (error) {
+      setStatus(error.response?.data?.detail || "Could not retry classification.");
+    } finally {
+      setLoading(false);
     }
   }
 
@@ -1679,7 +1898,7 @@ if (!token) {
     setReleaseAt("");
 
     setStatus(
-      "Randomly selecting questions from the full question bank..."
+      "Selecting approved questions against the generation blueprint..."
     );
 
     try {
@@ -1691,11 +1910,17 @@ if (!token) {
             bank_id: bank.bank_id,
             number_of_questions:
               Number(count),
+            topics: selectedTopics,
+            bloom_distribution: Object.fromEntries(
+              Object.entries(bloomDistribution).filter(([, value]) => Number(value) > 0)
+                .map(([level, value]) => [level, Number(value)])
+            ),
             exam_name: name,
           }
         );
 
       setPaper(r.data);
+      setPaperListRevision((revision) => revision + 1);
 
       setStatus(
         "Question paper generated in random order."
@@ -1748,6 +1973,7 @@ if (!token) {
         );
 
       setSecurity(r.data);
+      setPaperListRevision((revision) => revision + 1);
 
       setStatus(
         "Paper encrypted and securely stored."
@@ -1778,7 +2004,7 @@ if (!token) {
     setLoading(true);
 
     setStatus(
-      "Verifying SHA-256 hash and ECDSA signature..."
+      "Verifying encrypted package signature and original PDF hashes..."
     );
 
     try {
@@ -1790,7 +2016,9 @@ if (!token) {
 
       setStatus(
         r.data.valid
-          ? "Integrity and digital signature verified."
+          ? r.data.original_pdf_hashes_valid
+            ? "Encrypted package signature and original PDF SHA-256 / Keccak-256 verified."
+            : "Encrypted package signature verified; original PDF digest metadata is unavailable for this legacy paper."
           : r.data.reason
       );
 
@@ -1990,6 +2218,33 @@ if (!token) {
             onChange={upload}
           />
 
+          {extractionPreview && (
+            <div className="extraction-preview" role="region" aria-label="Question extraction report">
+              <h3>Extraction report: {extractionPreview.filename}</h3>
+              <p>
+                {extractionPreview.report.pages_processed} pages processed; {extractionPreview.report.text_extracted} text characters; {extractionPreview.report.candidate_questions} candidates; {extractionPreview.report.accepted_questions} accepted; {extractionPreview.report.rejected_candidates} rejected; {extractionPreview.report.duplicates} exact duplicates.
+              </p>
+              {extractionPreview.report.ocr_required_pages.length > 0 && (
+                <p className="login-error">OCR is required on page(s): {extractionPreview.report.ocr_required_pages.join(", ")}. Those pages have not been classified.</p>
+              )}
+              <ul>
+                {extractionPreview.report.pages.map((page) => (
+                  <li key={page.page}>Page {page.page}: {page.text_characters} text characters, {page.candidate_questions} candidates, {page.accepted_questions} accepted, {page.rejected_candidates} rejected{page.ocr_required ? " — OCR required" : ""}{page.multi_column_suspected ? " — multi-column layout" : ""}{page.table_like_layout_suspected ? " — table-like spacing" : ""}{page.equation_like_content ? " — equation-like content" : ""}{page.diagram_or_vector_art_present ? " — image/vector diagram" : ""}{page.failure_reasons.length ? ` — ${page.failure_reasons.join("; ")}` : ""}</li>
+                ))}
+              </ul>
+              <p className="hint">Review the extracted question text below. Classification and storage begin only after you confirm. This report cannot verify image content, equations, tables, or reading order automatically.</p>
+              <ol className="extraction-question-list">
+                {extractionPreview.questions.map((question, index) => (
+                  <li key={`${question.source_number}-${index}`}><strong>Source question {question.source_number}</strong><div>{question.text}</div></li>
+                ))}
+              </ol>
+              <button type="button" className="primary-button" onClick={confirmUpload} disabled={loading || extractionPreview.report.accepted_questions === 0 || extractionPreview.report.ocr_required_pages.length > 0}>
+                {extractionPreview.report.ocr_required_pages.length > 0 ? "OCR required before classification" : "Confirm and classify"}
+              </button>
+              <button type="button" className="secondary-button" onClick={() => { setPendingUploadFile(null); setExtractionPreview(null); setStatus("Upload cancelled before classification."); }}>Cancel</button>
+            </div>
+          )}
+
           {bank && (
   <div className="success">
 
@@ -2054,11 +2309,30 @@ if (!token) {
 
           </label>
 
-          <p className="hint">
-            Questions are randomly selected
-            from the entire uploaded question
-            bank and shown in a random order.
-          </p>
+          <fieldset className="blueprint-fieldset">
+            <legend>Topic selection (optional)</legend>
+            {[...new Set(questions.map((q) => q.topic).filter(Boolean))].map((topic) => (
+              <label className="blueprint-choice" key={topic}>
+                <input type="checkbox" checked={selectedTopics.includes(topic)}
+                  onChange={(event) => setSelectedTopics((previous) => event.target.checked
+                    ? [...previous, topic] : previous.filter((item) => item !== topic))} />
+                {topic}
+              </label>
+            ))}
+            {!questions.some((q) => q.topic) && <p className="hint">No explicit Unit, Module, Topic, or Chapter headings were identified in this source.</p>}
+          </fieldset>
+
+          <fieldset className="blueprint-fieldset">
+            <legend>Minimum Bloom level counts (optional)</legend>
+            {["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"].map((level) => (
+              <label className="blueprint-count" key={level}>
+                {level}
+                <input type="number" min="0" max={count} value={bloomDistribution[level] ?? 0}
+                  onChange={(event) => setBloomDistribution((previous) => ({ ...previous, [level]: event.target.value }))} />
+              </label>
+            ))}
+          </fieldset>
+          <p className="hint">Only APPROVED questions are eligible. Bloom counts are minimum targets; generation fails with availability details when a target cannot be met. Unmarked questions are not assigned invented marks.</p>
 
           <button
             disabled={!bank || loading}
@@ -2070,6 +2344,27 @@ if (!token) {
           </button>
 
         </section>
+
+        {recentPapers.some((item) => item.status === "GENERATED") && (
+          <section className="card">
+            <h2>Saved generated papers</h2>
+            <p className="hint">Generated papers and their blueprints are stored by the backend and can be resumed after a refresh or backend restart.</p>
+            <div className="list">
+              {recentPapers.filter((item) => item.status === "GENERATED").map((item) => (
+                <div className="question-review-row" key={item.paper_id}>
+                  <strong>{item.exam_name}</strong>
+                  <small className="question-metadata">{item.blueprint.number_of_questions} questions · {item.blueprint.topics?.length ? item.blueprint.topics.join(", ") : "All identified topics"} · {item.status}</small>
+                  <button type="button" className="secondary-button" onClick={() => {
+                    setPaper({ paper_id: item.paper_id, exam_name: item.exam_name,
+                      question_count: item.blueprint.number_of_questions, questions: [] });
+                    setSecurity(null);
+                    setStatus("Resumed saved generated paper.");
+                  }}>Resume paper</button>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
 
         {showQuestionBank && questions.length > 0 && (
 
@@ -2083,17 +2378,52 @@ if (!token) {
 
               {questions.map(
                 (q, i) => (
-
-                  <FormattedQuestion
-                    key={q.id}
-                    number={i + 1}
-                    question={{
-                      text: q.text,
-                      formatted:
-                        q.formatted,
-                    }}
-                  />
-
+                  <div className="question-review-row" key={q.id}>
+                    <FormattedQuestion
+                      number={i + 1}
+                      question={{ text: q.text, formatted: q.formatted }}
+                    />
+                    <small className="question-metadata">
+                      {q.topic ? `Topic: ${q.topic} · ` : "Topic: Unspecified · "}
+                      {q.bloom_level ? `Bloom: ${q.bloom_level} · ` : "Bloom: pending · "}
+                      {q.classification_status === "HELD" ? `HOLD: ${q.hold_reason || "manual review required"}` : q.classification_status}
+                    </small>
+                    {q.classification_status === "HELD" && (
+                      <div className="manual-question-review">
+                        <strong>Review this question before it can be used</strong>
+                        <p className="hint">Select the Bloom level based on the cognitive task, provide exact evidence quoted from the question, and record your rationale. Approval is recorded as manual review.</p>
+                        <div className="manual-review-fields">
+                          <label>Bloom level
+                            <select value={manualReviewInputs[q.question_id]?.bloom_level || ""}
+                              onChange={(event) => updateManualReview(q.question_id, "bloom_level", event.target.value)}>
+                              <option value="">Choose a level</option>
+                              {["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"].map((level) => <option key={level}>{level}</option>)}
+                            </select>
+                          </label>
+                          <label>Topic (optional; assign only after review)
+                            <input maxLength={80} value={manualReviewInputs[q.question_id]?.topic || ""}
+                              onChange={(event) => updateManualReview(q.question_id, "topic", event.target.value)} />
+                          </label>
+                        </div>
+                        <label>Exact evidence phrase(s), one per line
+                          <textarea rows="2" value={manualReviewInputs[q.question_id]?.evidence || ""}
+                            onChange={(event) => updateManualReview(q.question_id, "evidence", event.target.value)} />
+                        </label>
+                        <label>Review rationale (at least 20 characters)
+                          <textarea rows="2" minLength={20} maxLength={2000}
+                            value={manualReviewInputs[q.question_id]?.note || ""}
+                            onChange={(event) => updateManualReview(q.question_id, "note", event.target.value)} />
+                        </label>
+                        <div className="manual-review-actions">
+                          <button type="button" className="secondary-button" disabled={loading}
+                            onClick={() => retryQuestionClassification(q)}>Retry AI classification</button>
+                          <button type="button" disabled={loading || !manualReviewInputs[q.question_id]?.bloom_level ||
+                            !manualReviewInputs[q.question_id]?.evidence || (manualReviewInputs[q.question_id]?.note || "").trim().length < 20}
+                            onClick={() => approveManualQuestion(q)}>Approve after manual review</button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 )
               )}
 
@@ -2118,11 +2448,13 @@ if (!token) {
 
               {user.role === "CONTROLLER" ? (
                 (paper.questions || []).map((q) => (
-                  <FormattedQuestion
-                    key={q.number}
-                    number={q.number}
-                    question={q}
-                  />
+                  <div className="question-review-row" key={q.number}>
+                    <FormattedQuestion number={q.number} question={q} />
+                    <small className="question-metadata">
+                      {q.topic ? `Topic: ${q.topic} · ` : "Topic: Unspecified · "}
+                      {q.bloom_level ? `Bloom: ${q.bloom_level}` : "Bloom: not classified"}
+                    </small>
+                  </div>
                 ))
               ) : (
                 <p className="hint">
@@ -2186,9 +2518,12 @@ if (!token) {
                 </p>
 
                 <p>
-                  <b>Hash:</b>{" "}
+                  <b>Encrypted package SHA-256:</b>{" "}
                   {security.hash}
                 </p>
+
+                <p><b>Original PDF SHA-256:</b> {security.pdf_sha256_hash}</p>
+                <p><b>Original PDF Keccak-256:</b> {security.pdf_keccak256_hash}</p>
 
                 <p>
                   <b>Signature:</b>{" "}

@@ -6,13 +6,16 @@ PPTX/PDF Question Bank
         ↓
 Extract existing questions
         ↓
-Randomly select N questions
+Build a topic and Bloom-level blueprint
+        ↓
+Select N approved questions matching the blueprint
         ↓
 Generate Question Paper PDF
         ↓
 AES-256-GCM Encryption
         ↓
-SHA-256 Hash
+Independent PDF SHA-256 + Keccak-256 hashes
+Encrypted package SHA-256
         ↓
 ECDSA P-256 Digital Signature
         ↓
@@ -36,11 +39,11 @@ The complete encrypted package is hashed. This hash is stored as metadata and us
 
 ### 3. ECDSA
 
-An ECDSA P-256 key pair is generated once. The SHA-256 digest is signed with the ECDSA private key. Verification uses the public key.
+An ECDSA P-256 key pair signs metadata binding the original PDF's SHA-256 and Keccak-256 digests to the encrypted package hash. Development private keys are encrypted on disk using a key derived from the local development secret.
 
 ### 4. AES-key protection
 
-The AES-256 key is wrapped using RSA-4096-OAEP-SHA256. The RSA private key is kept locally for this development implementation. For production, move private keys to a KMS/HSM.
+The per-paper AES-256 key is wrapped using RSA-4096-OAEP-SHA256 by the development provider. `KmsKeyProvider` defines the adapter boundary, but no KMS/HSM adapter is configured here; production secure-paper operations fail closed until one is supplied.
 
 ### 5. Supabase Storage
 
@@ -88,18 +91,89 @@ POSTGRES_DSN=<your-supabase-postgresql-connection-string>
 
 FABRIC_AUDIT_URL=
 
+# Keep this in backend/.env only; never place it in frontend configuration.
+GEMINI_API_KEY=<your-gemini-api-key>
+GEMINI_MODEL=gemini-3.8-flash
+GEMINI_VERIFIER_MODEL=gemini-3.6-flash
+GEMINI_TIMEOUT_SECONDS=45
+GEMINI_REQUEST_RETRIES=1
+GEMINI_MAX_ATTEMPTS=3
+GEMINI_TOTAL_REQUEST_DEADLINE_SECONDS=60
+GEMINI_CIRCUIT_FAILURE_THRESHOLD=3
+GEMINI_CIRCUIT_COOLDOWN_SECONDS=30
+GEMINI_CIRCUIT_MAX_COOLDOWN_SECONDS=300
+BLOOM_CONFIDENCE_THRESHOLD=0.78
+BLOOM_MIN_CONFIDENCE_MARGIN=0.15
+BLOOM_MAX_RECLASSIFICATIONS=1
+
 Do not commit `.env` or secret keys to GitHub.
+
+### Isolated local development database
+
+The existing `backend/.env` is treated as production configuration and is not
+used when `APP_ENV=development` is set in the process environment. Development
+loads a separate `backend/.env.development` file and accepts only a PostgreSQL
+URL with a loopback host and a database name ending in `_dev`. Development
+object storage uses `backend/storage_dev/local_objects`; it does not call Supabase.
+
+For local Bloom/topic classification, set `GEMINI_API_KEY` in this active
+`backend/.env.development` file (or export it in the backend process
+environment). The backend reports only whether the key is configured and the
+selected model names; it never logs the key. The authenticated
+`GET /api/controller/gemini-readiness` endpoint checks the active process
+configuration without a network request. Add `?check_connectivity=true` only
+when you explicitly want a minimal authenticated request to the configured
+models. Controllers can explicitly request a probe with
+`POST /api/controller/gemini-connectivity/retry`. Transient requests use a
+bounded retry/deadline policy and a per-process circuit breaker. A missing key
+or unverified connectivity keeps questions on HOLD without sending question
+content.
+
+From the repository root, create the private development settings file and
+replace its placeholders with a local-only password and a long random JWT
+secret, and set `DEVELOPMENT_KEY_SECRET` to a separate random value of at least
+16 bytes. URL-encode special characters in the password used in `DATABASE_URL`:
+
+```sh
+cp backend/.env.example backend/.env.development
+```
+
+With Docker Compose installed, start only the local PostgreSQL service:
+
+```sh
+docker compose --env-file backend/.env.development up -d postgres
+```
+
+Then, from `backend/`, verify the target and connectivity without changing the
+schema:
+
+```sh
+APP_ENV=development python -m app.migrate --check-connection
+```
+
+Migrations are never applied at startup. When you later choose to migrate the
+local database, run this explicit command from `backend/`:
+
+```sh
+APP_ENV=development python -m app.migrate --apply
+```
+
+It applies `migrations/001_center_hierarchy.sql` followed by
+`migrations/002_question_banks_and_bloom.sql`. The command rejects production
+mode, non-loopback hosts, and database names that do not end in `_dev`. Do not
+use it for the hosted production database.
 
 
 ## Run Infrastructure
 
-The project uses:
+Production uses:
 
 - Supabase PostgreSQL for metadata
 - Supabase Storage for encrypted question papers
 - Hyperledger Fabric for optional audit integration
 
-No local PostgreSQL container is required. Supabase provides PostgreSQL and Storage.
+For local development, use the separate PostgreSQL service above. Local
+development storage stays on disk and does not use Supabase Storage.
 
 
 ## Backend
@@ -108,7 +182,7 @@ cd backend
 python3 -m venv venv
 source venv/bin/activate
 python -m pip install -r requirements.txt
-python -m uvicorn app.main:app --reload
+APP_ENV=development python -m uvicorn app.main:app --reload
 
 
 ## Frontend
@@ -154,10 +228,18 @@ The Master Center dashboard includes question bank upload, random paper generati
 
 The backend creates or extends `exam_centers`, `users`, and `paper_assignments` when the master-center APIs or login are first used. The matching SQL migration is also available at `backend/migrations/001_center_hierarchy.sql` for database administrators who prefer to apply schema changes manually. Registration, assignment, login, face verification, and paper-access events are mirrored to `backend/storage/audit_ledger.jsonl` for the master dashboard, including when a Fabric audit endpoint is configured.
 
+### Automated Bloom classification (Stage 1)
+
+Question-bank upload persists extracted questions in PostgreSQL and automatically classifies each question into Revised Bloom's Taxonomy using the Gemini Interactions API. Classification output includes an explanation, copied evidence phrases, and confidence scores for all six levels. Low-confidence, invalid, or conflicting results receive a separate verifier call and one bounded automatic reclassification; unresolved questions are held and excluded from generation. Explicit Unit, Module, Topic, or Chapter headings are attached to following questions. Blueprint generation accepts topic filters and minimum Bloom counts, selects only approved distinct questions, reports shortages, and persists the blueprint and question IDs in `generated_papers`.
+
+Apply `backend/migrations/002_question_banks_and_bloom.sql` and then `003_topics_blueprints_generated_papers.sql` after the center hierarchy migration when managing the database manually. These are additive; this change did not apply them. The application also ensures the matching tables when question-bank APIs are first used. Classification confidence thresholds and retry limits are configurable through the backend environment. Unit and marks fields remain unset unless explicit source metadata is available; the classifier does not invent them.
+
 
 ## Important Security Note
 
-This is a project/demo implementation. The RSA and ECDSA private keys are stored as PEM files under `backend/storage/keys`.
+Development uses encrypted private-key files under the configured storage directory. Existing unprotected legacy PEM private keys cause the new development provider to fail closed and require an explicit secure migration. Production KMS/HSM integration is not configured or active.
+
+Released center-officer viewing now requires a short-lived backend face-monitoring lease. The frontend checks a registered-face match at startup and sends periodic camera frames; a mismatch or camera failure closes the viewer. A delivered plaintext PDF cannot be revoked from a technically capable client, so this is a deterrent and session gate, not DRM. Risk scoring uses recent failures and observed IP changes; no location is inferred. Fabric remains excluded and no blockchain connection is made.
 
 For a production examination system, use a KMS/HSM, authenticated institute/exam-center identities, access control, key rotation, TLS, and a real Hyperledger Fabric gateway/chaincode deployment.
 

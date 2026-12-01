@@ -1,17 +1,18 @@
 from pathlib import Path
+from io import BytesIO
 from xml.sax.saxutils import escape
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.units import mm
-from reportlab.lib.enums import TA_CENTER
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
 from .formatter import parse_question
 
 
-def generate_pdf(path, exam_name, questions):
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
+def _build_pdf(target, exam_name, questions):
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.lib.enums import TA_CENTER
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
+
     doc = SimpleDocTemplate(
-        path,
+        target,
         pagesize=A4,
         leftMargin=20 * mm,
         rightMargin=20 * mm,
@@ -51,3 +52,15 @@ def generate_pdf(path, exam_name, questions):
         story.append(Spacer(1, 9))
 
     doc.build(story)
+
+
+def generate_pdf(path, exam_name, questions):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    _build_pdf(path, exam_name, questions)
+
+
+def generate_pdf_bytes(exam_name, questions):
+    """Build a PDF in memory so plaintext papers need not touch disk."""
+    output = BytesIO()
+    _build_pdf(output, exam_name, questions)
+    return output.getvalue()

@@ -1,15 +1,25 @@
 import io
-import numpy as np
-import face_recognition
+
+
+def _face_recognition():
+    """Load the optional camera/ML stack only when a face operation is used.
+
+    This keeps API startup and deterministic tests that mock face operations
+    independent of heavyweight model and numerical-library imports.
+    """
+    import face_recognition
+
+    return face_recognition
 
 
 def load_face_image(image_bytes: bytes):
-    return face_recognition.load_image_file(
+    return _face_recognition().load_image_file(
         io.BytesIO(image_bytes)
     )
 
 
 def detect_faces(image_bytes: bytes):
+    face_recognition = _face_recognition()
     image = load_face_image(image_bytes)
 
     locations = face_recognition.face_locations(image)
@@ -23,6 +33,7 @@ def encode_face(image_bytes: bytes):
     Exactly one face must be present.
     """
 
+    face_recognition = _face_recognition()
     image = load_face_image(image_bytes)
 
     locations = face_recognition.face_locations(image)
@@ -49,6 +60,9 @@ def compare_faces(
     captured_encoding: list,
     tolerance: float = 0.50,
 ):
+    import numpy as np
+
+    face_recognition = _face_recognition()
     stored_encoding = np.array(
         stored_encoding,
         dtype=np.float64,
@@ -95,6 +109,7 @@ def check_liveness(frame_bytes_list: list):
             "reason": "Not enough frames for liveness check",
         }
 
+    face_recognition = _face_recognition()
     face_data = []
 
     for frame_bytes in frame_bytes_list:

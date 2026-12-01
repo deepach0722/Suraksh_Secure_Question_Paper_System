@@ -1,16 +1,17 @@
 from pathlib import Path
+import logging
 from uuid import uuid4
 import json
 import hashlib
 import hmac
+import ipaddress
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 from fastapi import File, Form, UploadFile
-from fastapi import FastAPI, HTTPException, Header, Query
+from fastapi import FastAPI, HTTPException, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, model_validator
 import psycopg
 from .services.face_service import (
     encode_face,
@@ -28,14 +29,26 @@ from .services.auth import (
 from fastapi.responses import Response
 from .config import settings
 from .services.audit import AuditService
-from .services.extractor import extract_questions
+from .services.extractor import (
+    extract_questions, extract_questions_from_bytes,
+    extract_questions_with_diagnostics_from_bytes,
+)
 from .services.formatter import parse_question
 from .services.metadata import MetadataStore
-from .services.pdf_generator import generate_pdf
-from .services.security import SecurityManager
-from .services.selector import select_questions
+from .services.pdf_generator import generate_pdf_bytes
+from .services.security import SecurityManager, create_key_provider
+from .services.selector import select_blueprint_questions
 from .services.storage import SecureObjectStorage
-from .services.schema import ensure_center_schema
+from .services.schema import ensure_center_schema, ensure_question_bank_schema
+from .services.question_bank_store import QuestionBankStore
+from .services.bloom_classification import BloomClassificationService
+from .services.paper_store import GeneratedPaperStore
+from .services.risk import assess_login_risk, required_face_matches
+from .services.monitoring import PersistentPaperMonitoringSessions
+from .services.topic_classification import TopicClassificationService
+from .services.database import connect_database
+from .services.rate_limit import SlidingWindowRateLimiter, DatabaseSlidingWindowRateLimiter
+from .services.request_metadata import TrustedRequestMetadataMiddleware
 
 
 ROOT = Path(settings.storage_dir)
@@ -48,22 +61,170 @@ app = FastAPI(
     title="Suraksh Secure Question Paper System",
     version="4.0.0"
 )
+app.add_middleware(
+    TrustedRequestMetadataMiddleware,
+    trusted_proxy_cidrs=settings.trusted_proxy_cidrs,
+)
 security_scheme = HTTPBearer()
+pending_face_sessions = {}
+auth_rate_limiter = SlidingWindowRateLimiter(limit=10, window_seconds=900)
+face_rate_limiter = SlidingWindowRateLimiter(limit=8, window_seconds=600)
+monitor_rate_limiter = SlidingWindowRateLimiter(limit=180, window_seconds=600)
+shared_rate_limiter = DatabaseSlidingWindowRateLimiter()
+active_paper_monitoring = PersistentPaperMonitoringSessions()
+topic_classifier = TopicClassificationService()
+logger = logging.getLogger("suraksh.startup")
+
+
+@app.on_event("startup")
+async def report_safe_startup_readiness():
+    # This confirms only the active process configuration; it never logs key material.
+    logger.info("Gemini classification configured=%s classifier_model=%s verifier_model=%s",
+                bool(settings.gemini_api_key), settings.gemini_model,
+                settings.gemini_verifier_model)
+
+
+def pending_face_session(user):
+    """Return a live, user-bound pre-auth session or consume it as invalid."""
+    session_id = user.get("jti")
+    session = pending_face_sessions.get(session_id)
+    if not session:
+        return None
+    now = datetime.now(timezone.utc)
+    if (session.get("user_id") != str(user.get("sub")) or
+            now >= session.get("expires_at", session.get("created_at", now))):
+        pending_face_sessions.pop(session_id, None)
+        return None
+    return session
+
+
+def enforce_rate_limit(limiter, identity, request):
+    client_ip = request_client_ip(request)
+    key = hashlib.sha256(f"{identity}|{client_ip}".encode("utf-8")).hexdigest()
+    if not limiter.allow(key) or not shared_rate_limiter.allow(key, limiter.limit, limiter.window_seconds):
+        raise HTTPException(status_code=429, detail="Too many attempts. Try again later.")
+
+
+def record_local_security_event(event):
+    """Record security events locally without invoking optional external audit adapters."""
+    return audit.record_local(event)
+
+
+def request_client_ip(request: Request) -> str:
+    """Use the socket peer unless trusted middleware supplied a validated client IP.
+
+    Never read X-Forwarded-For or similar client-controlled headers here.
+    Deployments behind a proxy may set ``scope['suraksh_client_ip']`` only after
+    validating that proxy and its forwarding chain.
+    """
+    value = request.scope.get("suraksh_client_ip")
+    if value is None:
+        value = request.client.host if request.client else None
+    try:
+        return str(ipaddress.ip_address(value))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Could not determine client network address.")
+
+
+def auth_ip_hash(client_ip: str) -> str:
+    return hmac.new(settings.jwt_secret.encode("utf-8"),
+                    b"suraksh-auth-ip-v1:" + client_ip.encode("ascii"), hashlib.sha256).hexdigest()
+
+
+def trusted_location_hash(request: Request) -> str | None:
+    """HMAC an opaque location key injected by trusted server middleware only."""
+    signal = request.scope.get("suraksh_trusted_location")
+    if not isinstance(signal, dict) or signal.get("trusted") is not True:
+        return None
+    if signal.get("source") != "trusted_middleware":
+        return None
+    location_id = signal.get("location_id")
+    if not isinstance(location_id, str) or not location_id.strip() or len(location_id) > 256:
+        return None
+    message = b"suraksh-trusted-location-v1:" + location_id.strip().encode("utf-8")
+    return hmac.new(settings.jwt_secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def persist_login_risk_event(conn, *, actor_hash, user_id, ip_address, outcome, score, level,
+                             location_hash=None):
+    conn.execute(
+        """INSERT INTO login_risk_events
+           (actor_hash, user_id, ip_address, outcome, risk_score, risk_level, trusted_location_hash)
+           VALUES (%s, %s, %s::inet, %s, %s, %s, %s)""",
+        (actor_hash, user_id, ip_address, outcome, max(0, min(int(score), 100)), level, location_hash),
+    )
+
+
+def record_preauth_failure(user, request, reason):
+    session = pending_face_session(user)
+    if not session:
+        return
+    client_ip = request_client_ip(request)
+    with connect_database() as conn:
+        persist_login_risk_event(conn, actor_hash=session["actor_hash"], user_id=int(user["sub"]),
+            ip_address=client_ip, outcome="FAILURE", score=session["risk_score"],
+            level=session["risk_level"], location_hash=trusted_location_hash(request))
+        conn.commit()
+    record_local_security_event({"event": "FACE_AUTHENTICATION_FAILED", "actor_hash": session["actor_hash"],
+                                 "reason": reason})
 
 
 security_scheme = HTTPBearer()
 
 
 def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(security_scheme)
 ):
     try:
-        return decode_access_token(credentials.credentials)
+        user = decode_access_token(credentials.credentials)
+        actor_hash = user.get("actor_hash")
+        signed_ip_hash = user.get("auth_ip_hash")
+        if user.get("token_use") != "access" or not actor_hash or not signed_ip_hash:
+            raise ValueError("Access token is incomplete or not fully authenticated.")
+        client_ip = request_client_ip(request)
+        if not hmac.compare_digest(signed_ip_hash, auth_ip_hash(client_ip)):
+            with connect_database() as conn:
+                persist_login_risk_event(conn, actor_hash=actor_hash, user_id=int(user["sub"]),
+                    ip_address=client_ip, outcome="RISK_DENIED", score=25, level="MEDIUM",
+                    location_hash=trusted_location_hash(request))
+                conn.commit()
+            record_local_security_event({"event": "DIRECT_API_IP_CHANGE_DENIED", "actor_hash": actor_hash})
+            raise ValueError("Access token request context changed.")
+        location_hash = trusted_location_hash(request)
+        token_location_hash = user.get("trusted_location_hash")
+        if location_hash and token_location_hash and not hmac.compare_digest(location_hash, token_location_hash):
+            with connect_database() as conn:
+                persist_login_risk_event(conn, actor_hash=actor_hash, user_id=int(user["sub"]),
+                    ip_address=client_ip, outcome="RISK_DENIED", score=25, level="MEDIUM",
+                    location_hash=location_hash)
+                conn.commit()
+            record_local_security_event({"event": "DIRECT_API_LOCATION_CHANGE_DENIED", "actor_hash": actor_hash})
+            raise ValueError("Access token request context changed.")
+        with connect_database() as conn:
+            lock = conn.execute("SELECT locked_until FROM login_risk_locks WHERE actor_hash=%s", (actor_hash,)).fetchone()
+        if lock and lock[0] > datetime.now(timezone.utc):
+            record_local_security_event({"event": "PROTECTED_API_LOCKOUT_DENIED", "actor_hash": actor_hash})
+            raise ValueError("Account is temporarily locked.")
+        return user
     except Exception:
         raise HTTPException(
             status_code=401,
             detail="Invalid or expired token"
         )
+
+
+def get_face_auth_context(credentials: HTTPAuthorizationCredentials = Depends(security_scheme)):
+    try:
+        user = decode_access_token(credentials.credentials)
+        token_use = user.get("token_use")
+        if token_use == "access":
+            return user
+        if token_use != "preauth" or not pending_face_session(user):
+            raise ValueError("Pre-authentication session is invalid.")
+        return user
+    except Exception:
+        raise HTTPException(status_code=401, detail="Invalid or expired authentication session.")
 
 
 def require_role(required_role: str):
@@ -119,6 +280,22 @@ def ensure_master_resource_access(resource, current_user):
         raise HTTPException(status_code=403, detail="This resource belongs to another center.")
 
 
+def ensure_question_bank_source_access(resource, current_user):
+    """Require a verified session and an explicit matching center for faculty."""
+    role = current_user.get("role")
+    if role == "CONTROLLER":
+        return
+    if role == "MASTER_CENTER":
+        ensure_master_resource_access(resource, current_user)
+        return
+    if role == "CENTER_OFFICER":
+        owner_center_id = resource.get("owner_center_id")
+        if owner_center_id is None or str(owner_center_id) != str(current_user.get("center_id")):
+            raise HTTPException(status_code=403, detail="This source is not assigned to your center.")
+        return
+    raise HTTPException(status_code=403, detail="Question-bank source access denied.")
+
+
 allowed_origins = [
     origin.strip()
     for origin in settings.cors_origins.split(",")
@@ -141,18 +318,81 @@ app.add_middleware(
 
 
 question_banks = {}
-generated_papers = {}
 
-security = SecurityManager(str(ROOT / "keys"))
+key_provider = create_key_provider(
+    settings.app_env,
+    settings.security_key_provider,
+    settings.development_key_secret.encode() if settings.development_key_secret else None,
+    str(ROOT / "keys"),
+)
+security = SecurityManager(str(ROOT / "keys"), key_provider)
 object_storage = SecureObjectStorage()
 metadata_store = MetadataStore()
 audit = AuditService()
+question_bank_store = QuestionBankStore(content_crypto=security)
+paper_store = GeneratedPaperStore(content_crypto=security)
+bloom_classifier = BloomClassificationService()
+if hasattr(topic_classifier.provider, "readiness_provider"):
+    topic_classifier.provider.readiness_provider = bloom_classifier.provider
+
+
+def load_question_bank(bank_id: str, current_user=None, *, source_access=False):
+    """Authorize against the bank owner before fetching/decrypting question content."""
+    authorizer = None
+    if current_user is not None:
+        if source_access:
+            authorizer = lambda resource: ensure_question_bank_source_access(resource, current_user)
+        else:
+            authorizer = lambda resource: ensure_master_resource_access(resource, current_user)
+    bank = question_bank_store.get_bank(bank_id, authorizer=authorizer)
+    if bank:
+        question_banks[bank_id] = bank
+    return bank
+
+
+def load_question_bank_metadata(bank_id: str, current_user):
+    """Authorize and load metadata only, without decrypting extracted questions."""
+    return question_bank_store.get_bank_metadata(
+        bank_id,
+        authorizer=lambda resource: ensure_question_bank_source_access(resource, current_user),
+    )
+
+
+def load_generated_paper(paper_id: str, current_user=None):
+    authorizer = None
+    if current_user is not None:
+        authorizer = lambda resource: ensure_master_resource_access(resource, current_user)
+    paper = paper_store.get(paper_id, authorizer=authorizer)
+    if not paper:
+        return None
+    paper["questions"] = [q["text"] for q in paper["questions"]]
+    paper["source_numbers"] = [q["source_number"] for q in paper["questions"]]
+    paper["question_ids"] = list(paper["selected_question_ids"])
+    paper["secured"] = paper["status"] == "SECURED"
+    paper["metadata"] = paper["security_metadata"]
+    return paper
 
 
 class GenerateRequest(BaseModel):
     bank_id: str
-    number_of_questions: int
-    exam_name: str = "Question Paper"
+    number_of_questions: int = Field(ge=1, le=500)
+    exam_name: str = Field(default="Question Paper", min_length=1, max_length=160)
+    topics: list[str] = Field(default_factory=list, max_length=100)
+    bloom_distribution: dict[str, int] = Field(default_factory=dict)
+    total_marks: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def validate_blueprint(self):
+        if len(set(topic.strip().casefold() for topic in self.topics)) != len(self.topics):
+            raise ValueError("topics must not contain duplicates.")
+        return self
+
+
+class ManualQuestionReviewRequest(BaseModel):
+    bloom_level: Literal["Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create"]
+    evidence: list[str] = Field(min_length=1, max_length=3)
+    note: str = Field(min_length=20, max_length=2000)
+    topic: str | None = Field(default=None, min_length=2, max_length=80)
 
 
 class SecureRequest(BaseModel):
@@ -166,10 +406,16 @@ class PaperAssignmentRequest(BaseModel):
     release_at: datetime
 
 
+class MonitoringFailureRequest(BaseModel):
+    reason: Literal["camera_permission_denied", "camera_disconnected", "capture_failed", "stale_heartbeat"]
+    monitoring_session: str | None = None
+
+
 @app.get("/api/health")
 def health():
     return {
         "status": "ok",
+        "environment": settings.app_env,
         "storage": object_storage.mode,
         "metadata": metadata_store.mode,
         "audit": (
@@ -177,7 +423,52 @@ def health():
             if settings.fabric_audit_url
             else "local-audit-fallback"
         ),
+        "gemini_classification": {
+            "configured": bool(settings.gemini_api_key),
+            "classifier_model": settings.gemini_model,
+            "verifier_model": settings.gemini_verifier_model,
+            "fallback_model": settings.gemini_fallback_model,
+        },
     }
+
+
+@app.get("/api/controller/gemini-readiness")
+async def gemini_readiness(check_connectivity: bool = Query(default=False),
+                           include_free_tier_candidates: bool = Query(default=False),
+                           current_user=Depends(require_role("CONTROLLER"))):
+    """Inspect active Gemini config; network check runs only on explicit request."""
+    result = {"configured": bool(settings.gemini_api_key),
+              "classifier_model": settings.gemini_model,
+              "verifier_model": settings.gemini_verifier_model,
+              "fallback_model": settings.gemini_fallback_model,
+              "circuit_breaker": bloom_classifier.provider.circuit_breaker.snapshot(),
+              "connectivity_checked": False}
+    if check_connectivity:
+        check = await bloom_classifier.provider.check_connectivity(
+            include_free_tier_candidates=include_free_tier_candidates
+        )
+        result.update(check)
+        result["connectivity_checked"] = check.get("connectivity_checked", not check.get("retry_suppressed", False))
+        audit.record_local({"event": "GEMINI_CONNECTIVITY_CHECK",
+                            "actor": current_user.get("username"),
+                            "configured": result["configured"],
+                            "reachable": result.get("reachable", False)})
+    return result
+
+
+@app.post("/api/controller/gemini-connectivity/retry")
+async def retry_gemini_connectivity(current_user=Depends(require_role("CONTROLLER"))):
+    """Controller-triggered minimal connectivity probe; sends no bank content."""
+    check = await bloom_classifier.provider.check_connectivity()
+    audit.record_local({
+        "event": "GEMINI_CONNECTIVITY_RETRY",
+        "actor": current_user.get("username"),
+        "configured": check.get("configured", False),
+        "reachable": check.get("reachable", False),
+        "retry_suppressed": check.get("retry_suppressed", False),
+        "circuit_breaker": check.get("circuit_breaker", {}).get("state"),
+    })
+    return {**check, "connectivity_checked": check.get("connectivity_checked", True)}
 
 @app.get("/api/auth/me")
 def get_me(current_user=Depends(get_current_user)):
@@ -201,50 +492,193 @@ async def upload_question_bank(
         )
 
     bank_id = uuid4().hex
-    file_path = ROOT / f"{bank_id}{ext}"
-
-    file_path.write_bytes(await file.read())
-
+    file_bytes = await file.read()
+    source_sha256 = hashlib.sha256(file_bytes).hexdigest()
     try:
-        raw, questions = extract_questions(str(file_path))
+        ensure_center_schema()
+        ensure_question_bank_schema()
+        duplicate_banks = question_bank_store.find_banks_by_source_hash(
+            source_sha256, current_user.get("center_id")
+        )
+    except Exception as exc:
+        raise HTTPException(503, "Could not verify whether this question bank is already stored.") from exc
+    if duplicate_banks:
+        raise HTTPException(
+            409,
+            detail={"message": "This exact source file is already stored. Open an existing bank and use an explicit review/reclassification action instead of uploading a duplicate.",
+                    "existing_bank_ids": duplicate_banks},
+        )
+    try:
+        raw, questions = extract_questions_from_bytes(file_bytes, file.filename)
 
     except Exception as e:
-        file_path.unlink(missing_ok=True)
         raise HTTPException(
             400,
             f"Could not process file: {e}"
         )
 
     if not questions:
-        file_path.unlink(missing_ok=True)
         raise HTTPException(
             400,
             "No numbered questions were detected. "
             "Use formats such as 1., 2., 3. ..."
         )
 
-    question_banks[bank_id] = {
+    candidate_topics = sorted({q.get("topic") for q in questions if q.get("topic")})
+    for question in questions:
+        if question.get("topic"):
+            question["topic_status"] = "HEADING"
+            question["topic_confidence"] = 1.0
+        else:
+            topic_result = await topic_classifier.classify_question(question, candidate_topics)
+            question.update(topic_result)
+
+    try:
+        encrypted_source, source_security_metadata = security.encrypt_source_file(
+            file_bytes, bank_id, source_sha256
+        )
+        object_name = f"question-banks/{bank_id}{ext}.enc"
+        source_reference = object_storage.put(
+            object_name,
+            encrypted_source,
+            content_type="application/vnd.suraksh.encrypted-source",
+        )
+    except Exception as exc:
+        raise HTTPException(503, "Could not securely store the uploaded question bank.") from exc
+
+    bank = {
+        "bank_id": bank_id,
         "filename": file.filename,
-        "path": str(file_path),
+        "path": source_reference,
         "raw_text": raw,
         "questions": questions,
         "owner_center_id": current_user.get("center_id"),
+        "source_sha256": source_sha256,
+        "status": "PROCESSING",
     }
+    try:
+        question_bank_store.create_bank(
+            bank_id=bank_id,
+            owner_center_id=current_user.get("center_id"),
+            filename=file.filename,
+            source_path=source_reference,
+            source_sha256=bank["source_sha256"],
+            questions=questions,
+            source_security_metadata=source_security_metadata,
+        )
+    except Exception as exc:
+        # Keep the encrypted object as a recoverable orphan. Never remove the
+        # only successfully persisted source copy after a database failure.
+        raise HTTPException(500, "Could not persist the uploaded question bank.") from exc
+
+    question_banks[bank_id] = bank
+
+    for question in questions:
+        question_bank_store.mark_classifying(bank_id, question["question_id"])
+        result = await bloom_classifier.classify_question(question)
+        question_bank_store.save_classification(bank_id, question["question_id"], result)
+        question.update({
+            "classification_status": result["status"],
+            "bloom_level": (result.get("classification") or {}).get("bloom_level"),
+            "confidence": (result.get("classification") or {}).get("confidence"),
+            "confidence_scores": (result.get("classification") or {}).get("scores", {}),
+            "explanation": (result.get("classification") or {}).get("explanation"),
+            "evidence": (result.get("classification") or {}).get("evidence", []),
+            "verification_status": (result.get("verification") or {}).get("status"),
+            "verification_bloom_level": (result.get("verification") or {}).get("bloom_level"),
+            "verification_confidence": (result.get("verification") or {}).get("confidence"),
+            "validation_result": result.get("validation", {}),
+            "hold_reason": result.get("hold_reason"),
+            "classifier_model": result.get("classifier_model"),
+            "verifier_model": result.get("verifier_model"),
+            "unit": None,
+            "marks": None,
+        })
+        for event in result.get("events", []):
+            audit.record({
+                **event,
+                "actor": current_user.get("username"),
+                "center_id": current_user.get("center_id"),
+                "bank_id": bank_id,
+                "question_id": question["question_id"],
+            })
+
+    completion = question_bank_store.finish_bank(bank_id)
+    bank.update(completion)
+    bank["question_count"] = len(questions)
 
     return {
         "bank_id": bank_id,
         "filename": file.filename,
         "question_count": len(questions),
+        "status": completion["status"],
+        "approved_count": completion["approved_count"],
+        "held_count": completion["held_count"],
         "questions": questions,
     }
+
+
+@app.post("/api/question-bank/preview")
+async def preview_question_bank(file: UploadFile = File(...),
+                               current_user=Depends(require_master_admin)):
+    """Preview extraction and page diagnostics before any classification or save."""
+    if not file.filename or Path(file.filename).suffix.lower() not in {".pdf", ".pptx"}:
+        raise HTTPException(400, "Only PDF and PPTX files are supported.")
+    data = await file.read()
+    try:
+        _, questions, report = extract_questions_with_diagnostics_from_bytes(data, file.filename)
+    except Exception as exc:
+        # Keep parser internals and source content out of client-visible errors.
+        raise HTTPException(400, "Could not extract readable text from this document.") from exc
+    report["classification_started"] = False
+    report["question_count"] = len(questions)
+    return {"filename": Path(file.filename).name, "report": report,
+            "questions": [{"source_number": q["source_number"],
+                           "source_reference": q["source_reference"],
+                           "text": q["text"]} for q in questions]}
+
+
+@app.get("/api/question-bank/{bank_id}/source")
+def get_question_bank_source(bank_id: str, current_user=Depends(get_current_user)):
+    """Return an authorized source file decrypted in memory, never from a temp file."""
+    ensure_question_bank_schema()
+    bank = load_question_bank_metadata(bank_id, current_user)
+    if not bank:
+        raise HTTPException(404, "Question bank not found.")
+    ensure_question_bank_source_access(bank, current_user)
+    metadata = bank.get("source_security_metadata")
+    if not isinstance(metadata, dict):
+        raise HTTPException(410, "This historical source is not available through secure retrieval.")
+    if not hmac.compare_digest(str(metadata.get("source_sha256", "")), str(bank.get("source_sha256", ""))):
+        raise HTTPException(503, "Question-bank source verification failed.")
+    try:
+        encrypted_bytes = object_storage.get_reference(bank["path"])
+        plaintext = security.decrypt_source_file(encrypted_bytes, bank_id, metadata)
+    except Exception as exc:
+        audit.record({"event": "QUESTION_BANK_SOURCE_DECRYPTION_FAILED", "bank_id": bank_id,
+                      "actor": current_user.get("username"), "center_id": current_user.get("center_id")})
+        raise HTTPException(503, "Question-bank source verification failed.") from exc
+    content_type = ("application/pdf" if Path(bank["filename"]).suffix.lower() == ".pdf"
+                    else "application/vnd.openxmlformats-officedocument.presentationml.presentation")
+    safe_filename = "".join(ch for ch in Path(bank["filename"]).name if ch.isalnum() or ch in "._ -")
+    audit.record({"event": "QUESTION_BANK_SOURCE_RETRIEVED", "bank_id": bank_id,
+                  "actor": current_user.get("username"), "center_id": current_user.get("center_id")})
+    return Response(
+        content=plaintext,
+        media_type=content_type,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate", "Pragma": "no-cache",
+                 "X-Content-Type-Options": "nosniff",
+                 "Content-Disposition": f'attachment; filename="{safe_filename}"'},
+    )
 
 
 @app.get("/api/question-bank/{bank_id}/questions")
 def get_questions(
     bank_id: str,
-    current_user=Depends(require_master_admin)
+    current_user=Depends(get_current_user)
 ):
-    bank = question_banks.get(bank_id)
+    ensure_question_bank_schema()
+    bank = load_question_bank(bank_id, current_user, source_access=True)
 
     if not bank:
         raise HTTPException(
@@ -252,20 +686,103 @@ def get_questions(
             "Question bank not found."
         )
 
-    ensure_master_resource_access(bank, current_user)
+    ensure_question_bank_source_access(bank, current_user)
 
     return {
         "count": len(bank["questions"]),
+        "approved_count": bank["approved_count"],
+        "held_count": bank["held_count"],
+        "status": bank["status"],
         "questions": bank["questions"],
     }
+
+
+@app.post("/api/question-bank/{bank_id}/questions/{question_id}/review-approve")
+def manually_approve_question(
+    bank_id: str,
+    question_id: str,
+    review: ManualQuestionReviewRequest,
+    current_user=Depends(require_master_admin),
+):
+    """Approve an uncertain question only after explicit evidence-backed review."""
+    ensure_question_bank_schema()
+    bank = load_question_bank(bank_id, current_user)
+    if not bank:
+        raise HTTPException(status_code=404, detail="Question bank not found.")
+    ensure_master_resource_access(bank, current_user)
+    if not any(question["question_id"] == question_id for question in bank["questions"]):
+        raise HTTPException(status_code=404, detail="Question not found in this question bank.")
+    try:
+        result = question_bank_store.approve_manual_review(
+            bank_id, question_id, bloom_level=review.bloom_level,
+            evidence=review.evidence, note=review.note, topic=review.topic,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    audit.record_local({
+        "event": "QUESTION_MANUALLY_REVIEWED_AND_APPROVED",
+        "actor": current_user.get("username"), "center_id": current_user.get("center_id"),
+        "bank_id": bank_id, "question_id": question_id,
+        "bloom_level": review.bloom_level, "topic_assigned": bool(review.topic),
+    })
+    refreshed = load_question_bank(bank_id, current_user)
+    question = next(item for item in refreshed["questions"] if item["question_id"] == question_id)
+    return {"question": question, "bank": {key: refreshed[key] for key in
+            ("status", "question_count", "approved_count", "held_count")}}
+
+
+@app.post("/api/question-bank/{bank_id}/questions/{question_id}/reclassify")
+async def reclassify_question(
+    bank_id: str,
+    question_id: str,
+    request: Request,
+    current_user=Depends(require_master_admin),
+):
+    """Explicitly retry bounded Bloom classification for a held/pending row."""
+    enforce_rate_limit(auth_rate_limiter, f"question-reclassify:{current_user.get('sub')}", request)
+    ensure_question_bank_schema()
+    bank = load_question_bank(bank_id, current_user)
+    if not bank:
+        raise HTTPException(status_code=404, detail="Question bank not found.")
+    ensure_master_resource_access(bank, current_user)
+    question = next((item for item in bank["questions"] if item["question_id"] == question_id), None)
+    if question is None:
+        raise HTTPException(status_code=404, detail="Question not found in this question bank.")
+    if question.get("classification_status") not in {"HELD", "PENDING"}:
+        raise HTTPException(status_code=409, detail="Only HOLD or pending questions can be reclassified.")
+    result = await bloom_classifier.classify_question(question)
+    question_bank_store.save_classification(bank_id, question_id, result)
+    audit.record_local({
+        "event": "QUESTION_RECLASSIFICATION_RETRIED",
+        "actor": current_user.get("username"), "center_id": current_user.get("center_id"),
+        "bank_id": bank_id, "question_id": question_id,
+        "status": result.get("status"),
+        "bloom_level": (result.get("classification") or {}).get("bloom_level"),
+    })
+    refreshed = load_question_bank(bank_id, current_user)
+    updated_question = next(item for item in refreshed["questions"] if item["question_id"] == question_id)
+    return {"question": updated_question, "status": result.get("status"),
+            "hold_reason": result.get("hold_reason")}
 class LoginRequest(BaseModel):
     username: str
     password: str
 
 
 @app.post("/api/auth/login")
-def login(data: LoginRequest):
-    with psycopg.connect(settings.postgres_dsn) as conn:
+def login(data: LoginRequest, request: Request):
+    normalized_username = data.username.strip().casefold()
+    actor_hash = hashlib.sha256(normalized_username.encode("utf-8")).hexdigest()
+    ensure_center_schema()
+    enforce_rate_limit(auth_rate_limiter, actor_hash, request)
+    session_now = datetime.now(timezone.utc)
+    for pending_id, pending in list(pending_face_sessions.items()):
+        if (session_now - pending["created_at"]).total_seconds() > 300:
+            pending_face_sessions.pop(pending_id, None)
+    client_ip = request_client_ip(request)
+    location_hash = trusted_location_hash(request)
+    with connect_database() as conn:
         row = conn.execute(
             """
             SELECT u.id, u.username, u.password_hash, u.role, u.center_id,
@@ -276,68 +793,98 @@ def login(data: LoginRequest):
             """,
             (data.username,),
         ).fetchone()
+        risk_context = conn.execute(
+            """SELECT
+                 (SELECT COUNT(*) FROM login_risk_events
+                    WHERE actor_hash = %s AND outcome = 'FAILURE' AND risk_level <> 'LOCKED_ATTEMPT'
+                      AND created_at >= NOW() - INTERVAL '15 minutes'),
+                 (SELECT COUNT(*) FROM login_risk_events
+                    WHERE ip_address = %s::inet AND risk_level <> 'LOCKED_ATTEMPT'
+                      AND created_at >= NOW() - INTERVAL '15 minutes'),
+                 COALESCE((SELECT ip_address <> %s::inet FROM login_risk_events
+                    WHERE actor_hash = %s AND outcome = 'SUCCESS'
+                    ORDER BY event_id DESC LIMIT 1), FALSE),
+                 (SELECT locked_until FROM login_risk_locks WHERE actor_hash = %s),
+                 (SELECT trusted_location_hash FROM login_risk_events
+                    WHERE actor_hash = %s AND outcome = 'SUCCESS' AND trusted_location_hash IS NOT NULL
+                    ORDER BY event_id DESC LIMIT 1)""",
+            (actor_hash, client_ip, client_ip, actor_hash, actor_hash, actor_hash),
+        ).fetchone()
+
+    failed_attempts, ip_attempts = int(risk_context[0]), int(risk_context[1])
+    trusted_changed = bool(location_hash and risk_context[4] and location_hash != risk_context[4].strip())
+    risk = assess_login_risk(failed_attempts, bool(risk_context[2]), ip_attempts, trusted_changed)
+    if risk_context[3] and risk_context[3] > datetime.now(timezone.utc):
+        with connect_database() as conn:
+            persist_login_risk_event(conn, actor_hash=actor_hash, user_id=row[0] if row else None,
+                ip_address=client_ip, outcome="RISK_DENIED", score=risk["score"], level="LOCKED",
+                location_hash=location_hash)
+            conn.commit()
+        record_local_security_event({"event": "LOGIN_LOCKOUT_ENFORCED", "actor_hash": actor_hash})
+        raise HTTPException(status_code=429, detail="Sign-in temporarily blocked. Try again later.")
 
     if not row:
-        audit.record(
-            {
-                "event": "LOGIN_REJECTED",
-                "actor": data.username,
-                "reason": "UNKNOWN_USERNAME",
-            }
-        )
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid username or password",
-        )
+        with connect_database() as conn:
+            persist_login_risk_event(conn, actor_hash=actor_hash, user_id=None, ip_address=client_ip,
+                outcome="FAILURE", score=risk["score"], level=risk["level"], location_hash=location_hash)
+            conn.commit()
+        record_local_security_event({"event": "LOGIN_REJECTED", "actor_hash": actor_hash,
+                                     "reason": "INVALID_CREDENTIALS"})
+        raise HTTPException(status_code=401, detail="Invalid username or password")
 
     user_id, username, password_hash, role, center_id, is_active, center_name = row
 
-    if not is_active:
-        audit.record(
-            {
-                "event": "LOGIN_REJECTED",
-                "actor": username,
-                "center_id": center_id,
-                "reason": "INACTIVE_ACCOUNT",
-            }
-        )
-        raise HTTPException(
-            status_code=403,
-            detail="User account is inactive",
-        )
+    if not is_active or not verify_password(data.password, password_hash):
+        with connect_database() as conn:
+            persist_login_risk_event(conn, actor_hash=actor_hash, user_id=user_id, ip_address=client_ip,
+                outcome="FAILURE", score=risk["score"], level=risk["level"], location_hash=location_hash)
+            conn.commit()
+        record_local_security_event({"event": "LOGIN_REJECTED", "actor_hash": actor_hash,
+                                     "reason": "INVALID_CREDENTIALS"})
+        raise HTTPException(status_code=401, detail="Invalid username or password")
 
-    if not verify_password(data.password, password_hash):
-        audit.record(
-            {
-                "event": "LOGIN_REJECTED",
-                "actor": username,
-                "center_id": center_id,
-                "reason": "INVALID_PASSWORD",
-            }
-        )
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid username or password",
-        )
+    if risk["level"] in {"high", "critical"}:
+        lock_minutes = risk["lockout_minutes"]
+        with connect_database() as conn:
+            persist_login_risk_event(conn, actor_hash=actor_hash, user_id=user_id, ip_address=client_ip,
+                outcome="RISK_DENIED", score=risk["score"], level=risk["level"], location_hash=location_hash)
+            conn.execute(
+                """INSERT INTO login_risk_locks (actor_hash, locked_until, risk_level, updated_at)
+                   VALUES (%s, NOW() + make_interval(mins => %s), %s, NOW())
+                   ON CONFLICT (actor_hash) DO UPDATE SET locked_until=EXCLUDED.locked_until,
+                       risk_level=EXCLUDED.risk_level, updated_at=NOW()""",
+                (actor_hash, lock_minutes, risk["level"].upper()),
+            )
+            conn.commit()
+        record_local_security_event({"event": "LOGIN_RISK_LOCKED", "actor_hash": actor_hash,
+                                     "risk_score": risk["score"], "risk_level": risk["level"],
+                                     "lockout_minutes": lock_minutes, "reasons": risk["reasons"]})
+        raise HTTPException(status_code=429, detail="Sign-in temporarily blocked. Try again later.")
 
-    audit.record(
-        {
-            "event": "LOGIN_CREDENTIALS_ACCEPTED",
-            "actor": username,
-            "role": role,
-            "center_id": center_id,
-        }
-    )
+    record_local_security_event({"event": "LOGIN_PASSWORD_ACCEPTED", "actor_hash": actor_hash,
+                                 "risk_score": risk["score"], "risk_level": risk["level"],
+                                 "reasons": risk["reasons"]})
 
+    session_id = uuid4().hex
+    created_at = datetime.now(timezone.utc)
+    pending_face_sessions[session_id] = {"user_id": str(user_id), "live": False, "created_at": created_at,
+                                         "expires_at": created_at + timedelta(minutes=5),
+                                         "required_matches": required_face_matches(risk["level"]), "matches": 0,
+                                         "actor_hash": actor_hash, "client_ip": client_ip,
+                                         "trusted_location_hash": location_hash,
+                                         "risk_score": risk["score"], "risk_level": risk["level"]}
     token = create_access_token(
         user_id=user_id,
         username=username,
         role=role,
         center_id=center_id,
+        token_use="preauth",
+        expires_minutes=5,
+        jti=session_id,
     )
 
     return {
-        "access_token": token,
+        "pre_auth_token": token,
         "token_type": "bearer",
         "user": {
             "id": user_id,
@@ -345,6 +892,8 @@ def login(data: LoginRequest):
             "role": role,
             "center_id": center_id,
             "center_name": center_name,
+            "risk_level": risk["level"],
+            "required_face_matches": required_face_matches(risk["level"]),
         },
     }
 
@@ -353,7 +902,7 @@ def login(data: LoginRequest):
 def get_registration_parent_centers():
     """Return active Master Centers for unauthenticated Sub-Center registration."""
     ensure_center_schema()
-    with psycopg.connect(settings.postgres_dsn) as conn:
+    with connect_database() as conn:
         rows = conn.execute(
             """
             SELECT ec.id, ec.name, ec.code
@@ -439,7 +988,7 @@ async def request_center_registration(
         is_active = True
 
     try:
-        with psycopg.connect(settings.postgres_dsn) as conn:
+        with connect_database() as conn:
             if parent_center_id is not None:
                 parent = conn.execute(
                     """
@@ -518,7 +1067,8 @@ def generate_question_paper(
     request: GenerateRequest,
     current_user=Depends(require_master_admin)
 ):
-    bank = question_banks.get(request.bank_id)
+    ensure_question_bank_schema()
+    bank = load_question_bank(request.bank_id, current_user)
 
     if not bank:
         raise HTTPException(
@@ -528,28 +1078,37 @@ def generate_question_paper(
 
     ensure_master_resource_access(bank, current_user)
 
+    blueprint = {
+        "number_of_questions": request.number_of_questions,
+        "topics": list(dict.fromkeys(topic.strip() for topic in request.topics)),
+        "bloom_distribution": request.bloom_distribution,
+        "total_marks": request.total_marks,
+    }
     try:
-        selected_numbers = select_questions(
-            bank["questions"],
-            request.number_of_questions
-        )
+        selected_records = select_blueprint_questions(bank["questions"], blueprint)
+        if request.total_marks is not None:
+            if any(record.get("marks") is None for record in selected_records):
+                raise ValueError("Total marks cannot be validated because selected questions have no stored marks.")
+            actual_marks = sum(record["marks"] for record in selected_records)
+            if abs(actual_marks - request.total_marks) > 0.001:
+                raise ValueError(f"Selected questions total {actual_marks:g} marks; requested {request.total_marks:g}.")
 
     except ValueError as e:
         raise HTTPException(400, str(e))
 
-    selected_questions = [
-        bank["questions"][n - 1]["text"]
-        for n in selected_numbers
-    ]
+    selected_questions = [question["text"] for question in selected_records]
+    selected_source_numbers = [question["source_number"] for question in selected_records]
+    selected_question_ids = [question["question_id"] for question in selected_records]
 
     paper_id = uuid4().hex
 
-    generated_papers[paper_id] = {
-        "exam_name": request.exam_name,
-        "questions": selected_questions,
-        "source_numbers": selected_numbers,
-        "owner_center_id": current_user.get("center_id"),
-    }
+    try:
+        paper_store.create(
+            paper_id, request.bank_id, current_user.get("center_id"),
+            request.exam_name, blueprint, selected_records,
+        )
+    except Exception as exc:
+        raise HTTPException(500, "Could not persist the generated paper.") from exc
 
     result = {
         "paper_id": paper_id,
@@ -561,16 +1120,67 @@ def generate_question_paper(
             {
                 "number": i + 1,
                 "source_question": n,
+                "question_id": record["question_id"],
+                "bloom_level": record.get("bloom_level"),
+                "topic": record.get("topic"),
+                "marks": record.get("marks"),
                 "text": q,
                 "formatted": parse_question(q),
             }
-            for i, (n, q) in enumerate(
-                zip(selected_numbers, selected_questions)
+            for i, (n, q, record) in enumerate(
+                zip(selected_source_numbers, selected_questions, selected_records)
             )
         ]
     else:
         result["questions"] = []
+
+    audit.record({
+        "event": "PAPER_GENERATED",
+        "actor": current_user.get("username"),
+        "center_id": current_user.get("center_id"),
+        "paper_id": paper_id,
+        "bank_id": request.bank_id,
+        "question_ids": selected_question_ids,
+        "source_numbers": selected_source_numbers,
+        "question_count": len(selected_question_ids),
+        "exam_name": request.exam_name,
+        "blueprint": blueprint,
+        "generation_mode": "topic_and_bloom_blueprint",
+    })
     return result
+
+
+@app.get("/api/exam/generated-papers")
+def list_generated_question_papers(current_user=Depends(require_master_admin)):
+    ensure_question_bank_schema()
+    all_centers = current_user.get("role") == "CONTROLLER"
+    owner_center_id = None if all_centers else current_user.get("center_id")
+    if not all_centers and not owner_center_id:
+        raise HTTPException(status_code=403, detail="Account is not linked to a center.")
+    return {"papers": paper_store.list_for_owner(owner_center_id, all_centers)}
+
+
+@app.get("/api/exam/generated-papers/{paper_id}")
+def get_generated_question_paper(paper_id: str, current_user=Depends(require_master_admin)):
+    """Retrieve the persisted blueprint and selected question records."""
+    ensure_question_bank_schema()
+    paper = paper_store.get(
+        paper_id,
+        authorizer=lambda resource: ensure_master_resource_access(resource, current_user),
+    )
+    if not paper:
+        raise HTTPException(status_code=404, detail="Generated paper not found.")
+    ensure_master_resource_access(paper, current_user)
+    return {
+        "paper_id": paper["paper_id"],
+        "bank_id": paper["bank_id"],
+        "owner_center_id": paper["owner_center_id"],
+        "exam_name": paper["exam_name"],
+        "blueprint": paper["blueprint"],
+        "selected_question_ids": paper["selected_question_ids"],
+        "status": paper["status"],
+        "questions": paper["questions"],
+    }
 
 
 @app.post("/api/exam/{paper_id}/generate-pdf")
@@ -584,7 +1194,7 @@ def generate_question_paper_pdf(
             detail="Master Centers cannot generate or download an unencrypted PDF.",
         )
 
-    paper = generated_papers.get(paper_id)
+    paper = load_generated_paper(paper_id, current_user)
 
     if not paper:
         raise HTTPException(
@@ -594,15 +1204,7 @@ def generate_question_paper_pdf(
 
     ensure_master_resource_access(paper, current_user)
 
-    pdf_path = ROOT / f"SURAKSH_{paper_id}.pdf"
-
-    generate_pdf(
-        str(pdf_path),
-        paper["exam_name"],
-        paper["questions"]
-    )
-
-    paper["pdf_path"] = str(pdf_path)
+    ensure_master_resource_access(paper, current_user)
 
     return {
         "download_url": f"/api/exam/{paper_id}/download"
@@ -620,9 +1222,9 @@ def download_pdf(
             detail="Master Centers cannot download an unencrypted PDF.",
         )
 
-    paper = generated_papers.get(paper_id)
+    paper = load_generated_paper(paper_id, current_user)
 
-    if not paper or "pdf_path" not in paper:
+    if not paper:
         raise HTTPException(
             404,
             "PDF has not been generated."
@@ -630,11 +1232,15 @@ def download_pdf(
 
     ensure_master_resource_access(paper, current_user)
 
-    return FileResponse(
-        paper["pdf_path"],
-        media_type="application/pdf",
-        filename="Suraksh_Question_Paper.pdf"
-    )
+    try:
+        pdf_bytes = generate_pdf_bytes(paper["exam_name"], paper["questions"])
+    except Exception:
+        raise HTTPException(500, "PDF generation failed.")
+    return Response(content=pdf_bytes, media_type="application/pdf", headers={
+        "Content-Disposition": "attachment; filename=Suraksh_Question_Paper.pdf",
+        "Cache-Control": "no-store, no-cache, must-revalidate, private",
+        "Pragma": "no-cache", "X-Content-Type-Options": "nosniff",
+    })
 
 
 @app.post("/api/exam/{paper_id}/secure")
@@ -645,7 +1251,7 @@ def secure_question_paper(
 ):
     """Encrypt, hash, sign, wrap AES key, store, and audit a generated PDF."""
 
-    paper = generated_papers.get(paper_id)
+    paper = load_generated_paper(paper_id, current_user)
 
     if not paper:
         raise HTTPException(
@@ -656,7 +1262,7 @@ def secure_question_paper(
     ensure_master_resource_access(paper, current_user)
 
     is_master_center = current_user.get("role") == "MASTER_CENTER"
-    if is_master_center and paper.get("secured"):
+    if paper.get("secured"):
         raise HTTPException(status_code=409, detail="This paper has already been encrypted and secured.")
     release_at = request.release_at if request and not is_master_center else None
     if is_master_center and request and request.release_at is not None:
@@ -676,21 +1282,8 @@ def secure_question_paper(
                 detail="release_at must be in the future",
             )
 
-    if "pdf_path" not in paper:
-        pdf_path = ROOT / f"SURAKSH_{paper_id}.pdf"
-
-        generate_pdf(
-            str(pdf_path),
-            paper["exam_name"],
-            paper["questions"]
-        )
-
-        paper["pdf_path"] = str(pdf_path)
-
     try:
-        plain_bytes = Path(
-            paper["pdf_path"]
-        ).read_bytes()
+        plain_bytes = generate_pdf_bytes(paper["exam_name"], paper["questions"])
 
         encrypted_bytes, secure_metadata = security.secure_pdf(
             plain_bytes,
@@ -725,6 +1318,8 @@ def secure_question_paper(
         secure_metadata["storage_reference"] = storage_ref
         secure_metadata["object_name"] = object_name
         secure_metadata["owner_center_id"] = current_user.get("center_id")
+        secure_metadata["blueprint"] = paper["blueprint"]
+        secure_metadata["selected_question_ids"] = paper["selected_question_ids"]
 
         metadata_store.save(
             paper_id,
@@ -734,6 +1329,7 @@ def secure_question_paper(
             object_name,
             secure_metadata,
         )
+        paper_store.update_security(paper_id, "SECURED", secure_metadata)
 
         audit_result = audit.record(
             {
@@ -746,21 +1342,15 @@ def secure_question_paper(
             }
         )
 
-        # Remove plaintext after successful secure storage.
-        Path(paper["pdf_path"]).unlink(missing_ok=True)
-        paper.pop("pdf_path", None)
-        if is_master_center:
-            paper["questions"] = []
-            paper["source_numbers"] = []
-
-        paper["secured"] = True
-
         return {
             "paper_id": paper_id,
             "status": "secured",
             "storage": object_storage.mode,
             "metadata": metadata_store.mode,
             "hash": secure_metadata["sha256_hash"],
+            "encrypted_package_sha256": secure_metadata["sha256_hash"],
+            "pdf_sha256_hash": secure_metadata["pdf_sha256_hash"],
+            "pdf_keccak256_hash": secure_metadata["pdf_keccak256_hash"],
             "signature_algorithm": secure_metadata[
                 "signature_algorithm"
             ],
@@ -774,9 +1364,11 @@ def secure_question_paper(
         }
 
     except Exception as exc:
+        # The plaintext temporary file is retained on failure until secure storage
+        # and metadata persistence both succeed, avoiding deletion of the only copy.
         raise HTTPException(
             500,
-            f"Security processing failed: {exc}"
+            "Security processing failed."
         )
 
 
@@ -901,7 +1493,7 @@ def assign_paper_to_center(
     if not requested_center_ids:
         raise HTTPException(status_code=400, detail="Choose at least one Sub-Center.")
 
-    with psycopg.connect(settings.postgres_dsn) as conn:
+    with connect_database() as conn:
         allowed_center_ids = managed_center_ids(conn, current_user)
 
         paper = conn.execute(
@@ -999,7 +1591,7 @@ def get_registered_centers(
     current_user=Depends(require_master_admin),
 ):
     ensure_center_schema()
-    with psycopg.connect(settings.postgres_dsn) as conn:
+    with connect_database() as conn:
         allowed_center_ids = sorted(managed_center_ids(conn, current_user))
         rows = conn.execute(
             """
@@ -1037,7 +1629,7 @@ def get_registered_centers(
 def get_secure_papers_for_assignment(
     current_user=Depends(require_master_admin),
 ):
-    with psycopg.connect(settings.postgres_dsn) as conn:
+    with connect_database() as conn:
         if current_user.get("role") == "MASTER_CENTER":
             rows = conn.execute(
                 """
@@ -1074,7 +1666,7 @@ def get_all_paper_assignments(
     current_user=Depends(require_master_admin),
 ):
     ensure_center_schema()
-    with psycopg.connect(settings.postgres_dsn) as conn:
+    with connect_database() as conn:
         allowed_center_ids = managed_center_ids(conn, current_user)
         rows = conn.execute(
             """
@@ -1118,7 +1710,7 @@ def get_center_audit_events(
 ):
     """Show the full master audit or filter it to one center and its papers."""
     ensure_center_schema()
-    with psycopg.connect(settings.postgres_dsn) as conn:
+    with connect_database() as conn:
         allowed_center_ids = managed_center_ids(conn, current_user)
         center_rows = conn.execute(
             "SELECT id, name, code, parent_center_id FROM exam_centers"
@@ -1211,13 +1803,39 @@ def get_security_metadata(
         "signature_algorithm": metadata[
             "signature_algorithm"
         ],
+        "key_version": metadata.get("key_version", 1),
         "sha256_hash": metadata[
             "sha256_hash"
         ],
+        "pdf_sha256_hash": metadata.get("pdf_sha256_hash"),
+        "pdf_keccak256_hash": metadata.get("pdf_keccak256_hash"),
         "storage_reference": metadata[
             "storage_reference"
         ],
     }
+
+
+@app.post("/api/controller/key-rotation")
+def rotate_paper_wrapping_key(dry_run: bool = Query(False), current_user=Depends(get_current_user)):
+    """Dry-run or rotate every persisted envelope under the active wrapping key."""
+    if current_user.get("role") != "CONTROLLER":
+        raise HTTPException(status_code=403, detail="Controller authorization is required for key rotation.")
+    try:
+        result = metadata_store.rotate_all_envelopes(
+            security,
+            dry_run=dry_run,
+            progress=lambda event: audit.record_local({
+                **event, "actor": current_user.get("sub"),
+            }),
+        )
+    except Exception as exc:
+        audit.record_local({"event": "ENVELOPE_KEY_ROTATION_FAILED", "actor": current_user.get("sub")})
+        raise HTTPException(status_code=503, detail="Key rotation did not complete; old key versions were retained and retry is safe.") from exc
+    audit.record_local({
+        "event": "ENVELOPE_KEY_ROTATION_DRY_RUN" if dry_run else "ENVELOPE_KEY_ROTATION_COMPLETED",
+        "actor": current_user.get("sub"), **result,
+    })
+    return result
 
 
 @app.post("/api/exam/{paper_id}/verify")
@@ -1244,6 +1862,12 @@ def verify_secure_paper(
             encrypted_bytes,
             record["metadata"]
         )
+        if result.get("valid"):
+            security.decrypt_pdf(encrypted_bytes, record["metadata"])
+            result["original_pdf_hashes_valid"] = bool(
+                record["metadata"].get("pdf_sha256_hash")
+                and record["metadata"].get("pdf_keccak256_hash")
+            )
 
         audit.record(
             {
@@ -1262,7 +1886,7 @@ def verify_secure_paper(
     except Exception as exc:
         raise HTTPException(
             500,
-            f"Verification failed: {exc}"
+            "Verification failed."
         )
 
 
@@ -1299,10 +1923,6 @@ def secure_download(
             record["metadata"]
         )
 
-        output = ROOT / f"TEMP_DECRYPTED_{paper_id}.pdf"
-
-        output.write_bytes(pdf_bytes)
-
         audit.record(
             {
                 "event": "PAPER_DECRYPTED_FOR_DOWNLOAD",
@@ -1311,16 +1931,16 @@ def secure_download(
             }
         )
 
-        return FileResponse(
-            output,
-            media_type="application/pdf",
-            filename="Suraksh_Question_Paper.pdf"
-        )
+        return Response(content=pdf_bytes, media_type="application/pdf", headers={
+            "Content-Disposition": "attachment; filename=Suraksh_Question_Paper.pdf",
+            "Cache-Control": "no-store, no-cache, must-revalidate, private",
+            "Pragma": "no-cache", "X-Content-Type-Options": "nosniff",
+        })
 
-    except Exception as exc:
+    except Exception:
         raise HTTPException(
             500,
-            f"Secure download failed: {exc}"
+            "Secure download failed."
         )
 
 
@@ -1339,11 +1959,12 @@ def secure_download(
 )
 def timed_release_download(
     paper_id: str,
-    current_user=Depends(require_role("CENTER_OFFICER"))
+    current_user=Depends(require_role("CENTER_OFFICER")),
+    monitoring_session: str | None = Header(default=None, alias="X-Face-Monitor-Session"),
 ):
 
     # 1. Get paper from secure_papers
-    with psycopg.connect(settings.postgres_dsn) as conn:
+    with connect_database() as conn:
         paper_row = conn.execute(
             """
             SELECT paper_id, storage_path, metadata
@@ -1354,7 +1975,7 @@ def timed_release_download(
         ).fetchone()
 
     if not paper_row:
-        audit.record(
+        record_local_security_event(
             {
                 "event": "PAPER_ACCESS_DENIED",
                 "actor": current_user.get("username"),
@@ -1379,7 +2000,7 @@ def timed_release_download(
     # 2. Check center assignment
     center_id = current_user.get("center_id")
 
-    with psycopg.connect(settings.postgres_dsn) as conn:
+    with connect_database() as conn:
         assignment = conn.execute(
             """
             SELECT release_at, status
@@ -1393,7 +2014,7 @@ def timed_release_download(
         ).fetchone()
 
     if not assignment:
-        audit.record(
+        record_local_security_event(
             {
                 "event": "PAPER_ACCESS_DENIED",
                 "actor": current_user.get("username"),
@@ -1426,7 +2047,7 @@ def timed_release_download(
         if not verification["valid"]:
             raise HTTPException(status_code=500, detail="Encrypted paper integrity check failed.")
 
-        audit.record(
+        record_local_security_event(
             {
                 "event": "PAPER_ENCRYPTED_COPY_ACCESSED",
                 "actor": current_user.get("username"),
@@ -1448,29 +2069,167 @@ def timed_release_download(
         )
 
     # 4. Decrypt only after the assigned release time.
+    session = active_paper_monitoring.active(monitoring_session, paper_id, current_user.get("sub"))
+    if not session:
+        record_local_security_event({"event": "PAPER_MONITORING_FAILED", "actor": current_user.get("username"),
+                      "center_id": current_user.get("center_id"), "paper_id": paper_id,
+                      "reason": "INVALID_OR_EXPIRED_MONITORING_SESSION"})
+        raise HTTPException(status_code=403, detail="Start and pass face monitoring before viewing this paper.")
     pdf_bytes = security.decrypt_pdf(
         encrypted_bytes,
         record["metadata"]
     )
-
-    # 5. Audit
-    audit.record({
+    record_local_security_event({
         "event": "PAPER_RELEASED",
         "actor": current_user.get("username"),
         "paper_id": paper_id,
         "center_id": center_id,
         "release_at": release_at.isoformat(),
     })
-
-    # 6. Return PDF
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
-        headers={
-            "Content-Disposition":
-                "inline; filename=Suraksh_Question_Paper.pdf"
-        }
-    )   
+        headers={"Content-Disposition": "inline; filename=Suraksh_Question_Paper.pdf",
+                 "Cache-Control": "no-store, no-cache, must-revalidate, private",
+                 "Pragma": "no-cache", "X-Content-Type-Options": "nosniff"},
+    )
+
+
+@app.post("/api/exam/{paper_id}/monitoring/start")
+async def start_paper_monitoring(
+    request: Request,
+    paper_id: str,
+    files: list[UploadFile] = File(...),
+    current_user=Depends(require_role("CENTER_OFFICER")),
+):
+    enforce_rate_limit(monitor_rate_limiter, f"monitor-start:{current_user.get('sub')}", request)
+    if len(files) < 3:
+        record_local_security_event({"event": "PAPER_MONITORING_FAILED", "actor": current_user.get("username"),
+                      "paper_id": paper_id, "reason": "INSUFFICIENT_CAMERA_FRAMES"})
+        raise HTTPException(status_code=400, detail="Three camera frames are required to start monitoring.")
+    frames = [await frame.read() for frame in files[:5]]
+    if any(not frame for frame in frames):
+        record_local_security_event({"event": "PAPER_MONITORING_FAILED", "actor": current_user.get("username"),
+                      "paper_id": paper_id, "reason": "CAMERA_CAPTURE_FAILED"})
+        raise HTTPException(status_code=400, detail="Camera frame capture failed.")
+    if any(len(frame) > 5 * 1024 * 1024 for frame in frames):
+        record_local_security_event({"event": "PAPER_MONITORING_FAILED", "actor": current_user.get("username"),
+                                     "paper_id": paper_id, "reason": "CAMERA_FRAME_TOO_LARGE"})
+        raise HTTPException(status_code=413, detail="Camera frame exceeds the allowed size.")
+    try:
+        liveness = check_liveness(frames)
+    except Exception:
+        record_local_security_event({"event": "PAPER_MONITORING_FAILED", "actor": current_user.get("username"),
+                                     "paper_id": paper_id, "reason": "CAMERA_OR_FRAME_PROCESSING_FAILED"})
+        raise HTTPException(status_code=403, detail="Camera verification failed; paper access is blocked.")
+    user_id = int(current_user["sub"])
+    with connect_database() as conn:
+        assignment = conn.execute(
+            """SELECT pa.release_at FROM paper_assignments pa
+               WHERE pa.paper_id = %s AND pa.center_id = %s
+               ORDER BY pa.id DESC LIMIT 1""",
+            (paper_id, current_user.get("center_id")),
+        ).fetchone()
+        face_row = conn.execute("SELECT face_embedding FROM users WHERE id = %s AND is_active = TRUE", (user_id,)).fetchone()
+    if not assignment:
+        raise HTTPException(status_code=403, detail="Paper is not assigned to this center.")
+    release_at = assignment[0]
+    if release_at.tzinfo is None:
+        release_at = release_at.replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) < release_at:
+        raise HTTPException(status_code=423, detail="Paper is not released yet.")
+    if not liveness.get("live") or not face_row or not face_row[0]:
+        record_local_security_event({"event": "PAPER_MONITORING_DENIED", "actor": current_user.get("username"), "paper_id": paper_id,
+                      "reason": liveness.get("reason", "FACE_NOT_ENROLLED")})
+        raise HTTPException(status_code=403, detail="Face liveness verification failed or no face is enrolled.")
+    try:
+        match = compare_faces(face_row[0], encode_face(frames[-1]))
+    except ValueError:
+        match = {"matched": False}
+    if not match.get("matched"):
+        record_local_security_event({"event": "PAPER_MONITORING_DENIED", "actor": current_user.get("username"), "paper_id": paper_id,
+                      "reason": "REGISTERED_FACE_MISMATCH"})
+        raise HTTPException(status_code=403, detail="Registered face did not match.")
+    session_id = active_paper_monitoring.start(paper_id, current_user.get("sub"), current_user.get("center_id"))
+    record_local_security_event({"event": "PAPER_MONITORING_STARTED", "actor": current_user.get("username"),
+                  "center_id": current_user.get("center_id"), "paper_id": paper_id})
+    return {"monitoring_session": session_id, "active": True}
+
+
+@app.post("/api/exam/{paper_id}/monitoring/check")
+async def check_paper_monitoring(
+    request: Request,
+    paper_id: str,
+    file: UploadFile = File(...),
+    current_user=Depends(require_role("CENTER_OFFICER")),
+    monitoring_session: str | None = Header(default=None, alias="X-Face-Monitor-Session"),
+):
+    enforce_rate_limit(monitor_rate_limiter, f"monitor-check:{current_user.get('sub')}", request)
+    session = active_paper_monitoring.active(monitoring_session, paper_id, current_user.get("sub"))
+    if not session:
+        record_local_security_event({"event": "PAPER_MONITORING_FAILED", "actor": current_user.get("username"),
+                      "center_id": current_user.get("center_id"), "paper_id": paper_id,
+                      "reason": "INVALID_OR_EXPIRED_MONITORING_SESSION"})
+        raise HTTPException(status_code=403, detail="Paper monitoring session is invalid.")
+    image_bytes = await file.read()
+    if len(image_bytes) > 5 * 1024 * 1024:
+        active_paper_monitoring.end(monitoring_session, paper_id, current_user.get("sub"))
+        record_local_security_event({"event": "PAPER_MONITORING_FAILED", "actor": current_user.get("username"),
+                                     "paper_id": paper_id, "reason": "CAMERA_FRAME_TOO_LARGE"})
+        raise HTTPException(status_code=413, detail="Camera frame exceeds the allowed size.")
+    failure_reason = "CAMERA_CAPTURE_FAILED"
+    try:
+        if not image_bytes:
+            raise ValueError("empty")
+        encoding = encode_face(image_bytes)
+        failure_reason = "REGISTERED_FACE_MISMATCH"
+        with connect_database() as conn:
+            row = conn.execute("SELECT face_embedding FROM users WHERE id = %s AND is_active = TRUE", (int(current_user["sub"]),)).fetchone()
+        result = compare_faces(row[0], encoding) if row and row[0] else {"matched": False}
+    except ValueError as exc:
+        failure_reason = "MULTIPLE_FACES_DETECTED" if "Multiple faces" in str(exc) else "UNKNOWN_OR_UNREADABLE_FACE"
+        result = {"matched": False}
+    except Exception:
+        result = {"matched": False}
+    if not result.get("matched"):
+        active_paper_monitoring.end(monitoring_session, paper_id, current_user.get("sub"))
+        record_local_security_event({"event": "PAPER_MONITORING_FAILED", "actor": current_user.get("username"),
+                      "center_id": current_user.get("center_id"), "paper_id": paper_id,
+                      "reason": failure_reason})
+        raise HTTPException(status_code=403, detail="Camera unavailable or registered face mismatch; paper access paused.")
+    if not active_paper_monitoring.touch(monitoring_session):
+        record_local_security_event({"event": "PAPER_MONITORING_FAILED", "actor": current_user.get("username"),
+                                     "center_id": current_user.get("center_id"), "paper_id": paper_id,
+                                     "reason": "MONITORING_LEASE_EXPIRED"})
+        raise HTTPException(status_code=403, detail="Paper monitoring session expired; re-verify to continue.")
+    return {"active": True}
+
+
+@app.post("/api/exam/{paper_id}/monitoring/failure")
+def report_paper_monitoring_failure(
+    paper_id: str,
+    data: MonitoringFailureRequest,
+    request: Request,
+    current_user=Depends(require_role("CENTER_OFFICER")),
+):
+    """Accept a constrained browser camera failure report and revoke its lease."""
+    enforce_rate_limit(monitor_rate_limiter, f"monitor-failure:{current_user.get('sub')}", request)
+    with connect_database() as conn:
+        assignment = conn.execute(
+            "SELECT 1 FROM paper_assignments WHERE paper_id=%s AND center_id=%s LIMIT 1",
+            (paper_id, current_user.get("center_id")),
+        ).fetchone()
+    if not assignment:
+        raise HTTPException(status_code=403, detail="Paper is not assigned to this center.")
+    lease_revoked = False
+    if data.monitoring_session:
+        lease_revoked = active_paper_monitoring.end(data.monitoring_session, paper_id, current_user.get("sub"))
+    record_local_security_event({"event": "PAPER_MONITORING_FAILED", "actor": current_user.get("username"),
+                                 "center_id": current_user.get("center_id"), "paper_id": paper_id,
+                                 "reason": data.reason.upper()})
+    return {"recorded": True, "paper_access": "blocked" if lease_revoked else "not_started"}
+
+
 @app.get("/api/center-officer/test")
 def center_officer_test(
     current_user=Depends(require_role("CENTER_OFFICER"))
@@ -1491,7 +2250,7 @@ def get_center_exam_papers(
             detail="Center not assigned to this user"
         )
 
-    with psycopg.connect(settings.postgres_dsn) as conn:
+    with connect_database() as conn:
         rows = conn.execute(
             """
             SELECT
@@ -1526,9 +2285,16 @@ def get_center_exam_papers(
     }
 @app.post("/api/face/enroll")
 async def enroll_face(
+    request: Request,
     file: UploadFile = File(...),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_face_auth_context),
 ):
+    enforce_rate_limit(face_rate_limiter, f"enroll:{current_user.get('sub')}", request)
+    if current_user.get("token_use") == "preauth":
+        session = pending_face_session(current_user)
+        if not session or not session.get("live"):
+            pending_face_sessions.pop(current_user.get("jti"), None)
+            raise HTTPException(status_code=403, detail="Complete liveness verification before face enrollment.")
     allowed_roles = {"CONTROLLER", "MASTER_CENTER", "CENTER_OFFICER"}
 
     if current_user.get("role") not in allowed_roles:
@@ -1553,7 +2319,7 @@ async def enroll_face(
 
     user_id = current_user["sub"]
 
-    with psycopg.connect(settings.postgres_dsn) as conn:
+    with connect_database() as conn:
         result = conn.execute(
             """
             UPDATE users
@@ -1591,9 +2357,11 @@ async def enroll_face(
     }
 @app.post("/api/face/liveness")
 async def verify_liveness(
+    request: Request,
     files: list[UploadFile] = File(...),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_face_auth_context),
 ):
+    enforce_rate_limit(face_rate_limiter, f"liveness:{current_user.get('sub')}", request)
     if current_user.get("role") not in {
         "CONTROLLER",
         "MASTER_CENTER",
@@ -1605,6 +2373,9 @@ async def verify_liveness(
         )
 
     if len(files) < 3:
+        if current_user.get("token_use") == "preauth":
+            record_preauth_failure(current_user, request, "INSUFFICIENT_LIVENESS_FRAMES")
+            pending_face_sessions.pop(current_user.get("jti"), None)
         raise HTTPException(
             status_code=400,
             detail="At least 3 frames are required",
@@ -1616,17 +2387,38 @@ async def verify_liveness(
         image_bytes = await file.read()
 
         if not image_bytes:
+            if current_user.get("token_use") == "preauth":
+                record_preauth_failure(current_user, request, "EMPTY_LIVENESS_FRAME")
+                pending_face_sessions.pop(current_user.get("jti"), None)
             raise HTTPException(
                 status_code=400,
                 detail="Empty camera frame received",
             )
 
+        if len(image_bytes) > 5 * 1024 * 1024:
+            if current_user.get("token_use") == "preauth":
+                record_preauth_failure(current_user, request, "LIVENESS_FRAME_TOO_LARGE")
+                pending_face_sessions.pop(current_user.get("jti"), None)
+            record_local_security_event({"event": "LIVENESS_CHECK_FAILED", "actor": current_user.get("username"),
+                                         "reason": "CAMERA_FRAME_TOO_LARGE"})
+            raise HTTPException(status_code=413, detail="Camera frame exceeds the allowed size.")
         frame_bytes_list.append(image_bytes)
 
-    result = check_liveness(frame_bytes_list)
+    try:
+        result = check_liveness(frame_bytes_list)
+    except Exception:
+        if current_user.get("token_use") == "preauth":
+            record_preauth_failure(current_user, request, "LIVENESS_PROCESSING_FAILED")
+            pending_face_sessions.pop(current_user.get("jti"), None)
+        record_local_security_event({"event": "LIVENESS_CHECK_FAILED", "actor": current_user.get("username"),
+                                     "reason": "CAMERA_OR_FRAME_PROCESSING_FAILED"})
+        raise HTTPException(status_code=400, detail="Liveness verification could not be completed.")
 
     if not result["live"]:
-        audit.record(
+        if current_user.get("token_use") == "preauth":
+            record_preauth_failure(current_user, request, "LIVENESS_REJECTED")
+            pending_face_sessions.pop(current_user.get("jti"), None)
+        record_local_security_event(
             {
                 "event": "LIVENESS_CHECK_FAILED",
                 "actor": current_user.get("username"),
@@ -1643,6 +2435,12 @@ async def verify_liveness(
             },
         )
 
+    if current_user.get("token_use") == "preauth":
+        session = pending_face_session(current_user)
+        if not session:
+            raise HTTPException(status_code=401, detail="Authentication session expired.")
+        session["live"] = True
+
     return {
         "live": True,
         "message": "Liveness verification successful",
@@ -1650,23 +2448,39 @@ async def verify_liveness(
     }
 @app.post("/api/face/verify")
 async def verify_face(
+    request: Request,
     file: UploadFile = File(...),
-    current_user=Depends(get_current_user),
+    current_user=Depends(get_face_auth_context),
 ):
+    enforce_rate_limit(face_rate_limiter, f"verify:{current_user.get('sub')}", request)
+    client_ip = request_client_ip(request)
+    location_hash = trusted_location_hash(request)
+    session = None
+    if current_user.get("token_use") == "preauth":
+        session = pending_face_session(current_user)
+        if not session or not session.get("live"):
+            pending_face_sessions.pop(current_user.get("jti"), None)
+            raise HTTPException(status_code=403, detail="Complete liveness verification before face matching.")
     try:
         image_bytes = await file.read()
+        if not image_bytes or len(image_bytes) > 5 * 1024 * 1024:
+            raise ValueError("Invalid face capture")
 
         captured_encoding = encode_face(image_bytes)
 
-    except ValueError as exc:
+    except Exception:
+        if session:
+            record_preauth_failure(current_user, request, "FACE_CAPTURE_FAILED")
+            pending_face_sessions.pop(current_user.get("jti"), None)
+        record_local_security_event({"event": "FACE_VERIFICATION_FAILED", "actor": current_user.get("username"),
+                                     "reason": "CAPTURE_FAILED"})
         raise HTTPException(
-            status_code=400,
-            detail=str(exc),
+            status_code=400, detail="Face verification could not be completed."
         )
 
     user_id = int(current_user["sub"])
 
-    with psycopg.connect(settings.postgres_dsn) as conn:
+    with connect_database() as conn:
         row = conn.execute(
             """
             SELECT face_embedding
@@ -1678,7 +2492,9 @@ async def verify_face(
         ).fetchone()
 
     if not row or not row[0]:
-        audit.record(
+        if session:
+            record_preauth_failure(current_user, request, "REGISTERED_FACE_MISSING")
+        record_local_security_event(
             {
                 "event": "FACE_NOT_ENROLLED",
                 "actor": current_user.get("username"),
@@ -1692,13 +2508,19 @@ async def verify_face(
 
     stored_encoding = row[0]
 
-    result = compare_faces(
-        stored_encoding,
-        captured_encoding,
-    )
+    try:
+        result = compare_faces(stored_encoding, captured_encoding)
+    except Exception:
+        if session:
+            record_preauth_failure(current_user, request, "FACE_MATCH_PROCESSING_FAILED")
+            pending_face_sessions.pop(current_user.get("jti"), None)
+        raise HTTPException(status_code=400, detail="Face verification could not be completed.")
 
     if not result["matched"]:
-        audit.record(
+        if session:
+            record_preauth_failure(current_user, request, "REGISTERED_FACE_MISMATCH")
+            pending_face_sessions.pop(current_user.get("jti"), None)
+        record_local_security_event(
             {
                 "event": "FACE_VERIFICATION_FAILED",
                 "actor": current_user.get("username"),
@@ -1710,7 +2532,7 @@ async def verify_face(
             detail="Face verification failed",
         )
 
-    audit.record(
+    record_local_security_event(
         {
             "event": "FACE_VERIFIED",
             "actor": current_user.get("username"),
@@ -1718,8 +2540,42 @@ async def verify_face(
         }
     )
 
-    return {
+    response = {
         "verified": True,
         "message": "Face verification successful",
         "distance": result["distance"],
     }
+    if session:
+        location_changed_during_verification = bool(
+            location_hash and session.get("trusted_location_hash") and
+            location_hash != session.get("trusted_location_hash")
+        )
+        if client_ip != session.get("client_ip") or location_changed_during_verification:
+            session["required_matches"] = max(2, session.get("required_matches", 1))
+            session["risk_score"] = max(25, session.get("risk_score", 0))
+            session["risk_level"] = "medium" if session.get("risk_level") == "low" else session.get("risk_level")
+        session["matches"] = session.get("matches", 0) + 1
+        if session["matches"] < session.get("required_matches", 1):
+            response["verified"] = False
+            response["additional_match_required"] = True
+            response.pop("distance", None)
+            return response
+        with connect_database() as conn:
+            persist_login_risk_event(conn, actor_hash=session["actor_hash"], user_id=user_id,
+                ip_address=client_ip, outcome="SUCCESS", score=session["risk_score"],
+                level=session["risk_level"], location_hash=location_hash or session.get("trusted_location_hash"))
+            conn.commit()
+        record_local_security_event({"event": "LOGIN_AUTHENTICATED", "actor_hash": session["actor_hash"],
+                                     "risk_score": session["risk_score"], "risk_level": session["risk_level"]})
+        pending_face_sessions.pop(current_user.get("jti"), None)
+        response["access_token"] = create_access_token(
+            user_id=user_id,
+            username=current_user.get("username"),
+            role=current_user.get("role"),
+            center_id=current_user.get("center_id"),
+            auth_ip_hash=auth_ip_hash(client_ip),
+            actor_hash=session["actor_hash"],
+            risk_level=session["risk_level"],
+            trusted_location_hash=location_hash or session.get("trusted_location_hash"),
+        )
+    return response

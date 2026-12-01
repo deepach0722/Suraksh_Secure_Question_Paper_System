@@ -1,4 +1,20 @@
 services:
-  # Supabase is used for PostgreSQL and Storage.
-  services:
-  # Supabase provides PostgreSQL and Storage.
+  postgres:
+    image: postgres:16-alpine
+    container_name: suraksh-postgres-dev
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-suraksh_dev}
+      POSTGRES_USER: ${POSTGRES_USER:-suraksh_dev}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in backend/.env.development}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-54329}:5432"
+    volumes:
+      - suraksh-dev-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+volumes:
+  suraksh-dev-postgres:

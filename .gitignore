@@ -1,10 +1,12 @@
 __pycache__/
 *.pyc
 .env
+.env.development
 .venv/
 node_modules/
 frontend/dist/
 backend/storage/*
+backend/storage_dev/
 !backend/storage/keys/
 backend/storage/keys/*.pem
 backend/venv/

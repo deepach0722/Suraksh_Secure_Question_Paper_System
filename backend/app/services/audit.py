@@ -20,24 +20,34 @@ class AuditService:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def record(self, event: dict):
+        if settings.fabric_audit_url:
+            try:
+                response = httpx.post(settings.fabric_audit_url, json={"timestamp": datetime.now(timezone.utc).isoformat(), **event}, timeout=5)
+                response.raise_for_status()
+                mode = "hyperledger-fabric"
+            except Exception as exc:
+                payload = {"timestamp": datetime.now(timezone.utc).isoformat(), **event, "fabric_error": str(exc)}
+                mode = "local-audit-fallback"
+                self._append_local(payload)
+                return {"mode": mode, "record": payload}
+        else:
+            mode = "local-audit-fallback"
         payload = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             **event,
         }
-        if settings.fabric_audit_url:
-            try:
-                response = httpx.post(settings.fabric_audit_url, json=payload, timeout=5)
-                response.raise_for_status()
-                mode = "hyperledger-fabric"
-            except Exception as exc:
-                payload["fabric_error"] = str(exc)
-                mode = "local-audit-fallback"
-        else:
-            mode = "local-audit-fallback"
+        self._append_local(payload)
+        return {"mode": mode, "record": payload}
 
+    def record_local(self, event: dict):
+        """Write locally without attempting any external audit integration."""
+        payload = {"timestamp": datetime.now(timezone.utc).isoformat(), **event}
+        self._append_local(payload)
+        return {"mode": "local-audit-fallback", "record": payload}
+
+    def _append_local(self, payload):
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(payload, separators=(",", ":")) + "\n")
-        return {"mode": mode, "record": payload}
 
     def list_events(self, limit: int | None = 300):
         """Return the latest locally mirrored records for the master dashboard."""
